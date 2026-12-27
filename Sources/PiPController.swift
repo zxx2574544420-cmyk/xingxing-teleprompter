@@ -78,6 +78,7 @@ final class PiPController: NSObject, ObservableObject {
     private var pumpTimer: DispatchSourceTimer?
     private var interruptionCount = 0
     private var startFailureCount = 0
+    private var diagnosticsTimer: Timer?
 
     // Debug counters, surfaced in the preview label once a second.
     private var framesEnqueued = 0
@@ -148,7 +149,9 @@ final class PiPController: NSObject, ObservableObject {
             let callVC = AVPictureInPictureVideoCallViewController()
             // Window size in points (Zoom sample uses 280x210); the
             // 720x480 frame buffer is scaled into it.
-            callVC.preferredContentSize = CGSize(width: 360, height: 240)
+            // 300x200 keeps the 3:2 frame ratio inside the system's
+            // PiP window bounds on iPhone (360pt is near full width).
+            callVC.preferredContentSize = CGSize(width: 300, height: 200)
             callVC.view.backgroundColor = .black
             // v11: do NOT set callVC.view.bounds manually — the system
             // sizes the PiP window from preferredContentSize and the
@@ -291,6 +294,7 @@ final class PiPController: NSObject, ObservableObject {
         startMicCapture()
         startSilentAudio()
         startRendering()
+        startDiagnosticsTimer()
         updateDiagnostics()
         guard let pipController else {
             // Simulator / unsupported: still render into the preview host
@@ -311,7 +315,14 @@ final class PiPController: NSObject, ObservableObject {
 
     private func startPiPWithRetry(attempt: Int) {
         guard let pipController, !pipController.isPictureInPictureActive else { return }
-        if pipController.isPictureInPicturePossible {
+        // Video-call PiP requires the source view to be in a window,
+        // visible and non-transparent at start time; starting while
+        // detached fails silently. Wait for readiness like possible.
+        let sourceReady = sourceView.map {
+            $0.window != nil && !$0.isHidden && $0.alpha > 0.01
+                && $0.bounds.width > 1 && $0.bounds.height > 1
+        } ?? false
+        if pipController.isPictureInPicturePossible && sourceReady {
             pipController.startPictureInPicture()
             engine?.status = "悬浮小窗开启中…"
             updateDiagnostics()
@@ -322,7 +333,7 @@ final class PiPController: NSObject, ObservableObject {
                 self?.startPiPWithRetry(attempt: attempt + 1)
             }
         } else {
-            lastError = "系统不允许小窗启动（possible=false），看诊断行"
+            lastError = "小窗启动不了（possible/源视图未就绪），看诊断行"
             engine?.status = lastError
             updateDiagnostics()
         }
@@ -441,16 +452,50 @@ final class PiPController: NSObject, ObservableObject {
         }
         let pipState = pipController == nil ? "未建"
             : (pipController!.isPictureInPictureActive ? "悬浮中" : "已建未浮")
-        var text = "PiP:\(pipState) 支持:\(AVPictureInPictureController.isPictureInPictureSupported() ? "是" : "否")"
-            + " 可启:\(pipController?.isPictureInPicturePossible == true ? "是" : "否")"
+        // v12 one-shot indicators: if the window dies over Camera,
+        // these say why — app suspended (state/bgTime), mic engine
+        // stopped, another app owns audio, source view detached from
+        // its window, or the signing tool changed the bundle id
+        // (which resets mic permission).
+        let appState: String
+        switch UIApplication.shared.applicationState {
+        case .active: appState = "前台"
+        case .inactive: appState = "过渡"
+        case .background: appState = "后台"
+        @unknown default: appState = "?"
+        }
+        let bgTime = UIApplication.shared.backgroundTimeRemaining
+        let bgText = bgTime > 3600 ? "∞" : "\(Int(bgTime))s"
+        let srcText: String
+        if let sourceView {
+            srcText = "窗:\(sourceView.window != nil ? "有" : "无")"
+                + " 隐:\(sourceView.isHidden ? "是" : "否")"
+                + " α:\(String(format: "%.1f", sourceView.alpha))"
+                + " \(Int(sourceView.bounds.width))x\(Int(sourceView.bounds.height))"
+        } else { srcText = "无源视图" }
+        var text = "PiP:\(pipState) 可启:\(pipController?.isPictureInPicturePossible == true ? "是" : "否")"
+            + " 状态:\(appState) 后台余:\(bgText)"
             + " 音频:\(session.category.rawValue)/\(session.mode.rawValue)"
-            + " 麦克风:\(perm)/\(micCaptureRunning && audioEngine.isRunning ? "采集中" : "未采集")"
+            + " 他音:\(session.isOtherAudioPlaying ? "有" : "无")"
+            + " 麦克风:\(perm)/\(audioEngine.isRunning ? "引擎跑" : "引擎停")"
             + " 保活:\(silentPlayer?.isPlaying == true ? "播" : "停")"
             + " 打断:\(interruptionCount)"
+            + " 源:\(srcText)"
             + " 后台:\(modes) 帧:\(framesEnqueued)"
+            + " 包:\(Bundle.main.bundleIdentifier ?? "?")"
         if !lastError.isEmpty { text += " ⚠️\(lastError)" }
         DispatchQueue.main.async { [weak self] in
             self?.engine?.diagnostics = text
+        }
+    }
+
+    /// Diagnostics must refresh on their own: after returning from
+    /// Camera the old event-driven line was stale and proved nothing.
+    private func startDiagnosticsTimer() {
+        guard diagnosticsTimer == nil else { return }
+        diagnosticsTimer = Timer.scheduledTimer(withTimeInterval: 1.0,
+                                                repeats: true) { [weak self] _ in
+            self?.updateDiagnostics()
         }
     }
 

@@ -24,6 +24,13 @@ workflows:
           echo "=== IPA Info.plist check (background modes + mic usage) ==="
           /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" Payload/Teleprompter.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" Payload/Teleprompter.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" Payload/Teleprompter.app/Info.plist
+          # Hard-fail the build if XcodeGen ever drops voip/mic keys:
+          # without them call-style PiP dies over Camera silently.
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" Payload/Teleprompter.app/Info.plist | grep -q voip
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" Payload/Teleprompter.app/Info.plist | grep -q audio
+          test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' Payload/Teleprompter.app/Info.plist)"
+          echo "plist check passed: audio+voip+mic present"
       - name: Simulator self-test screenshot
         script: |
           set -ex
