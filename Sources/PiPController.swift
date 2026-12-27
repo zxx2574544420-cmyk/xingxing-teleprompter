@@ -70,6 +70,23 @@ final class PiPController: NSObject, ObservableObject {
     private var recognitionTask: SFSpeechRecognitionTask?
     private var speechWanted = false
     private var speechRestartCount = 0
+    // v16: generation token + backoff. cancel() itself fires the
+    // result handler with an error, which used to schedule another
+    // restart, doubling every time (restart storm when Camera holds
+    // the mic or the on-device model is missing).
+    private var speechGeneration = 0
+    private var speechBackoff: TimeInterval = 0.4
+    private var speechNextRetry = Date.distantPast
+    private var speechTriedOnDevice = false
+    private var suppressModeChange = false
+    private let requestLock = NSLock()
+    private func currentRequest() -> SFSpeechAudioBufferRecognitionRequest? {
+        requestLock.lock(); defer { requestLock.unlock() }
+        return recognitionRequest
+    }
+    private func setRequest(_ r: SFSpeechAudioBufferRecognitionRequest?) {
+        requestLock.lock(); recognitionRequest = r; requestLock.unlock()
+    }
 
     weak var engine: PrompterEngine?
 
@@ -312,8 +329,9 @@ final class PiPController: NSObject, ObservableObject {
                         if self.floatingWanted { self.startSpeechRecognition() }
                     case .denied, .restricted:
                         self.speechWanted = false
-                        self.engine?.voiceStatus = "语音识别没授权，已按匀速滚动（去设置打开）"
+                        self.suppressModeChange = true
                         self.engine?.followMode = .steady
+                        self.engine?.voiceStatus = "语音识别没授权，已按匀速滚动（去设置打开）"
                     case .notDetermined:
                         self.engine?.voiceStatus = "语音识别待授权"
                     @unknown default:
@@ -536,12 +554,19 @@ final class PiPController: NSObject, ObservableObject {
         }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             // 保活 + 语音跟读共用这一路麦克风，不另开引擎跟相机抢。
-            self?.recognitionRequest?.append(buffer)
+            self?.currentRequest()?.append(buffer)
         }
         audioEngine.prepare()
         do {
             try audioEngine.start()
             micCaptureRunning = true
+            // v16: tap format can change when Camera grabs/releases
+            // the mic (route/sample-rate). A recognition request fed
+            // buffers in a new format silently stops producing
+            // results, so rebuild it against the fresh tap.
+            if speechWanted && floatingWanted && !interruptionActive {
+                startSpeechRecognition()
+            }
         } catch {
             micCaptureRunning = false
             lastError = "麦克风采集没启动：\(error.localizedDescription)"
@@ -630,7 +655,9 @@ final class PiPController: NSObject, ObservableObject {
             if self.floatingWanted && !self.interruptionActive {
                 if !self.audioEngine.isRunning { self.startMicCapture() }
                 if self.silentPlayer?.isPlaying != true { self.startSilentAudio() }
-                if self.speechWanted && self.recognitionTask == nil {
+                if self.speechWanted && self.recognitionTask == nil
+                    && self.audioEngine.isRunning
+                    && Date() >= self.speechNextRetry {
                     self.startSpeechRecognition()
                 }
             }
@@ -646,6 +673,7 @@ final class PiPController: NSObject, ObservableObject {
 
     /// 界面切换跟读方式时调用。
     func setFollowMode(_ mode: FollowMode) {
+        if suppressModeChange { suppressModeChange = false; return }
         engine?.followMode = mode
         speechWanted = mode == .voice
         if speechWanted {
@@ -657,6 +685,7 @@ final class PiPController: NSObject, ObservableObject {
                         if self.floatingWanted { self.startSpeechRecognition() }
                     } else if status == .denied || status == .restricted {
                         self.speechWanted = false
+                        self.suppressModeChange = true
                         self.engine?.followMode = .steady
                         self.engine?.voiceStatus = "语音识别没授权，已按匀速滚动（去设置打开）"
                     }
@@ -669,26 +698,35 @@ final class PiPController: NSObject, ObservableObject {
     }
 
     private func startSpeechRecognition() {
-        guard speechWanted, floatingWanted else { return }
+        guard speechWanted, floatingWanted, !interruptionActive else { return }
+        // No mic permission = no buffers = instant error loop.
+        guard AVAudioSession.sharedInstance().recordPermission == .granted else {
+            engine?.voiceStatus = "麦克风没授权，跟读用不了（去设置打开）"
+            return
+        }
         guard let speechRecognizer, speechRecognizer.isAvailable else {
             engine?.voiceStatus = "语音识别暂不可用，已按匀速滚动"
+            speechNextRetry = Date().addingTimeInterval(5)
             return
         }
         stopSpeechRecognition()
+        speechGeneration += 1
+        let generation = speechGeneration
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        // 能本地识别就本地：不依赖网络、延迟低；不支持时系统自动走云端。
-        if speechRecognizer.supportsOnDeviceRecognition {
+        // 能本地识别就本地：不依赖网络、延迟低。本地模型没下载时
+        // 会直接报错，报错后降级云端重试一次，不死循环。
+        if speechRecognizer.supportsOnDeviceRecognition && !speechTriedOnDevice {
             request.requiresOnDeviceRecognition = true
         }
-        // 把文案喂给识别器当上下文，专名/店名识别更准。
         if let engine {
             request.contextualStrings = engine.sentences
         }
-        recognitionRequest = request
+        setRequest(request)
         recognitionTask = speechRecognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard let self else { return }
+            guard let self, generation == self.speechGeneration else { return }
             if let result {
+                self.speechBackoff = 0.4
                 let text = result.bestTranscription.formattedString
                 DispatchQueue.main.async {
                     guard let engine = self.engine else { return }
@@ -698,11 +736,13 @@ final class PiPController: NSObject, ObservableObject {
                 }
                 if result.isFinal {
                     self.restartSpeechSoon()
+                    return
                 }
             }
             if error != nil {
-                // 识别任务约 1 分钟到顶/被相机打断都会报错：只要还想
-                // 悬浮跟读就重建，不让跟读悄悄死掉。
+                if request.requiresOnDeviceRecognition {
+                    self.speechTriedOnDevice = true
+                }
                 self.restartSpeechSoon()
             }
         }
@@ -710,24 +750,29 @@ final class PiPController: NSObject, ObservableObject {
     }
 
     private func restartSpeechSoon() {
-        recognitionTask?.cancel()
-        recognitionTask = nil
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
+        stopSpeechRecognition()
         guard speechWanted, floatingWanted, !interruptionActive else { return }
         speechRestartCount += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, self.speechWanted, self.floatingWanted else { return }
+        // Exponential backoff capped at 8s: Camera holding the mic or
+        // a missing model must not spin up tasks several times a
+        // second and fight Camera for the input.
+        let delay = speechBackoff
+        speechBackoff = min(speechBackoff * 2, 8)
+        speechNextRetry = Date().addingTimeInterval(delay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.speechWanted, self.floatingWanted,
+                  !self.interruptionActive else { return }
             if !self.audioEngine.isRunning { self.startMicCapture() }
             self.startSpeechRecognition()
         }
     }
 
     private func stopSpeechRecognition() {
+        speechGeneration += 1
         recognitionTask?.cancel()
         recognitionTask = nil
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
+        currentRequest()?.endAudio()
+        setRequest(nil)
     }
 
     private func startSilentAudio() {
@@ -1012,6 +1057,10 @@ final class PiPController: NSObject, ObservableObject {
         let totalHeight = cachedTotalHeight
         if engine.offset > totalHeight + Double(height) / 2 {
             engine.offset = 0
+            // Loop back to top: voice position must reset too or
+            // matching stays pinned at the end and never advances.
+            engine.voiceTargetOffset = 0
+            engine.voiceMatchedCount = 0
         }
 
         // v14: cache the three attribute sets (current/dim/main);

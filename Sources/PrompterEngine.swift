@@ -37,6 +37,7 @@ final class PrompterEngine: ObservableObject {
     var voiceTargetOffset: Double = 0
     /// 已匹配到的文案字数（归一化后），匹配只在它之后找。
     var voiceMatchedCount: Int = 0
+    var lastVoiceMatchAt = Date.distantPast
     private var countdownTimer: Timer?
 
     var sentences: [String] {
@@ -94,6 +95,10 @@ final class PrompterEngine: ObservableObject {
         let current = starts.lastIndex(where: { $0 <= offset + 1 }) ?? 0
         let target = min(max(current + delta, 0), starts.count - 1)
         offset = starts[target]
+        // Keep voice state in sync or the next match jumps back.
+        voiceTargetOffset = offset
+        let offs = charOffsets()
+        voiceMatchedCount = offs.lastIndex(where: { $0 <= offset + 1 }).map { $0 + 1 } ?? 0
     }
 
     func advance(dt: Double) {
@@ -103,6 +108,11 @@ final class PrompterEngine: ObservableObject {
             let diff = voiceTargetOffset - offset
             if diff > 0.5 {
                 offset += min(diff, max(60, diff * 2.5) * dt)
+            } else if Date().timeIntervalSince(lastVoiceMatchAt) > 6 {
+                // 识别卡住/相机抢麦时别冻死：慢速爬行兜底，
+                // 识别恢复后目标会重新接管。
+                offset += speed * 0.5 * dt
+                voiceTargetOffset = max(voiceTargetOffset, offset)
             }
         } else {
             offset += speed * dt
@@ -206,14 +216,17 @@ final class PrompterEngine: ObservableObject {
             let segment = Array(scriptChars[start..<end])
             if segment.isEmpty { continue }
             let score = Double(lcsLength(tail, segment)) / Double(tail.count)
-            // 同分取更靠后的（念得更远），但不许倒退超过已匹配
-            if score > bestScore || (score == bestScore && end > bestEnd) {
+            // 同分取更靠前的：重复词/口头禅同分取远会误跳一截。
+            if score > bestScore + 0.001 {
                 bestScore = score
                 bestEnd = end
             }
         }
         guard bestEnd > voiceMatchedCount, bestScore >= 0.55 else { return false }
+        // 单次最多推进 36 字：串词/背景人声不许一跳半篇。
+        bestEnd = min(bestEnd, voiceMatchedCount + 36)
         voiceMatchedCount = bestEnd
+        lastVoiceMatchAt = Date()
         // 当前句保持在中心：目标 offset = 该字所在行
         let idx = min(bestEnd - 1, offsets.count - 1)
         voiceTargetOffset = max(voiceTargetOffset, offsets[max(0, idx)])
