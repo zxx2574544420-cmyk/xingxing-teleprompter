@@ -12,7 +12,7 @@ import UIKit
 ///   an IOSurface cannot be read there and the window stays black even
 ///   though frames are enqueued (v1/v2 bug).
 /// - frames are only enqueued while the layer `isReadyForMoreMediaData`,
-///   driven by `requestMediaDataWhenReadyOnQueue`.
+///   driven by `requestMediaDataWhenReady(on:using:)`.
 /// - PTS is a simple frame counter (frameIndex / 30) against a timebase
 ///   that starts at zero with rate 1, so timing can never drift into the
 ///   future.
@@ -67,6 +67,75 @@ final class PiPController: NSObject {
 
     var isSupported: Bool { pipController != nil }
     var isActive: Bool { pipController?.isPictureInPictureActive ?? false }
+
+    // MARK: - Queue API (sampleBufferRenderer on iOS 18+, layer below)
+    // The layer queue methods are deprecated from iOS 18 in favour of
+    // `displayLayer.sampleBufferRenderer`; the old Swift name
+    // `requestMediaDataWhenReadyOnQueue(_:usingBlock:)` no longer compiles.
+    // Deployment target is iOS 16, so route through these helpers.
+    // `controlTimebase` stays on the layer: the renderer's `timebase` is
+    // read-only (changing it needs a render synchronizer).
+
+    private func requestFramesWhenReady() {
+        if #available(iOS 18.0, *) {
+            displayLayer.sampleBufferRenderer.requestMediaDataWhenReady(on: renderQueue) { [weak self] in
+                self?.pumpFrames()
+            }
+        } else {
+            displayLayer.requestMediaDataWhenReady(on: renderQueue) { [weak self] in
+                self?.pumpFrames()
+            }
+        }
+    }
+
+    private var readyForMoreMediaData: Bool {
+        if #available(iOS 18.0, *) {
+            return displayLayer.sampleBufferRenderer.isReadyForMoreMediaData
+        }
+        return displayLayer.isReadyForMoreMediaData
+    }
+
+    private func flushRemovingImage() {
+        if #available(iOS 18.0, *) {
+            displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true,
+                                                    completionHandler: nil)
+        } else {
+            displayLayer.flushAndRemoveImage()
+        }
+    }
+
+    private var renderingFailed: Bool {
+        if #available(iOS 18.0, *) {
+            return displayLayer.sampleBufferRenderer.status == .failed
+        }
+        return displayLayer.status == .failed
+    }
+
+    private var renderingStatusText: String {
+        let status: AVQueuedSampleBufferRenderingStatus
+        let error: Error?
+        if #available(iOS 18.0, *) {
+            status = displayLayer.sampleBufferRenderer.status
+            error = displayLayer.sampleBufferRenderer.error
+        } else {
+            status = displayLayer.status
+            error = displayLayer.error
+        }
+        switch status {
+        case .unknown: return "unknown"
+        case .rendering: return "rendering"
+        case .failed: return "failed:\(error?.localizedDescription ?? "?")"
+        @unknown default: return "?"
+        }
+    }
+
+    private func enqueueFrame(_ sample: CMSampleBuffer) {
+        if #available(iOS 18.0, *) {
+            displayLayer.sampleBufferRenderer.enqueue(sample)
+        } else {
+            displayLayer.enqueue(sample)
+        }
+    }
 
     func start() {
         activateAudioSession()
@@ -149,10 +218,8 @@ final class PiPController: NSObject {
                 CMTimebaseSetTime(timebase, time: .zero)
                 CMTimebaseSetRate(timebase, rate: 1)
             }
-            self.displayLayer.flushAndRemoveImage()
-            self.displayLayer.requestMediaDataWhenReadyOnQueue(self.renderQueue) { [weak self] in
-                self?.pumpFrames()
-            }
+            self.flushRemovingImage()
+            self.requestFramesWhenReady()
         }
     }
 
@@ -160,7 +227,7 @@ final class PiPController: NSObject {
     /// Enqueues frames at a steady 30fps cadence, only while the layer
     /// reports it is ready for more.
     private func pumpFrames() {
-        while displayLayer.isReadyForMoreMediaData {
+        while readyForMoreMediaData {
             // Pace to 30fps: if the next frame is not due yet, wait for
             // the layer to ask again instead of flooding it.
             let now = Date()
@@ -195,14 +262,7 @@ final class PiPController: NSObject {
         let now = Date()
         guard now.timeIntervalSince(lastDebugUpdate) >= 1 else { return }
         lastDebugUpdate = now
-        let statusText: String
-        switch displayLayer.status {
-        case .unknown: statusText = "unknown"
-        case .rendering: statusText = "rendering"
-        case .failed: statusText = "failed:\(displayLayer.error?.localizedDescription ?? "?")"
-        @unknown default: statusText = "?"
-        }
-        let text = "帧 \(framesEnqueued) 丢 \(framesDropped) layer:\(statusText)"
+        let text = "帧 \(framesEnqueued) 丢 \(framesDropped) layer:\(renderingStatusText)"
         DispatchQueue.main.async { [weak self] in
             self?.engine?.debugInfo = text
         }
@@ -261,10 +321,10 @@ final class PiPController: NSObject {
             sampleBufferOut: &sample)
         guard sampleStatus == noErr, let sample else { return false }
 
-        if displayLayer.status == .failed {
-            displayLayer.flushAndRemoveImage()
+        if renderingFailed {
+            flushRemovingImage()
         }
-        displayLayer.enqueue(sample)
+        enqueueFrame(sample)
         frameIndex += 1
         return true
     }
@@ -385,3 +445,4 @@ extension PiPController: AVPictureInPictureSampleBufferPlaybackDelegate {
         completionHandler()
     }
 }
+
