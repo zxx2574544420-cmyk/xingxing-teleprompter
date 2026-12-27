@@ -1,20 +1,50 @@
 import SwiftUI
+import AVFoundation
 import UIKit
 
 /// Hosts the sample-buffer layer in the hierarchy so iOS can promote
 /// it to Picture in Picture. This is also the on-screen preview:
 /// what you see here is exactly what the floating window shows.
+/// Host view that keeps the display layer sized to its bounds on EVERY
+/// layout pass. The old version set the layer frame in updateUIView,
+/// which SwiftUI calls before layout with bounds == .zero and does not
+/// reliably call again when only the size changes — so the layer stayed
+/// 0x0 and the preview (and PiP, which derives its size from the layer)
+/// rendered black even though frames were enqueued (v3 bug:
+/// "帧 1332 丢 0 layer:rendering" but all black).
+final class PiPHostView: UIView {
+    var displayLayer: AVSampleBufferDisplayLayer? {
+        didSet {
+            oldValue?.removeFromSuperlayer()
+            if let displayLayer {
+                layer.addSublayer(displayLayer)
+                setNeedsLayout()
+            }
+        }
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // Never leave the layer at zero size: fall back to 3:2.
+        let rect = bounds.width > 1 && bounds.height > 1
+            ? bounds
+            : CGRect(x: 0, y: 0, width: 360, height: 240)
+        displayLayer?.frame = rect
+    }
+}
+
 struct PiPLayerHost: UIViewRepresentable {
     let controller: PiPController
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
+    func makeUIView(context: Context) -> PiPHostView {
+        let view = PiPHostView()
         view.backgroundColor = .black
-        controller.displayLayer.frame = CGRect(x: 0, y: 0, width: 320, height: 213)
-        view.layer.addSublayer(controller.displayLayer)
+        view.displayLayer = controller.displayLayer
         return view
     }
-    func updateUIView(_ uiView: UIView, context: Context) {
-        controller.displayLayer.frame = uiView.bounds
+    func updateUIView(_ uiView: PiPHostView, context: Context) {
+        if uiView.displayLayer !== controller.displayLayer {
+            uiView.displayLayer = controller.displayLayer
+        }
+        uiView.setNeedsLayout()
     }
 }
 

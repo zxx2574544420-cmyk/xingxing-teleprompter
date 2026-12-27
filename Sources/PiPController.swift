@@ -19,6 +19,7 @@ import UIKit
 final class PiPController: NSObject {
     let displayLayer = AVSampleBufferDisplayLayer()
     private var pipController: AVPictureInPictureController?
+    private var renderSynchronizer: AVSampleBufferRenderSynchronizer?
     private var silentPlayer: AVAudioPlayer?
     weak var engine: PrompterEngine?
 
@@ -40,8 +41,22 @@ final class PiPController: NSObject {
 
     override init() {
         super.init()
-        displayLayer.videoGravity = .resizeAspectFill
-        displayLayer.backgroundColor = UIColor.black.cgColor
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor(red: 0, green: 0.1, blue: 0.35, alpha: 1).cgColor
+        // Non-zero default size so PiP knows the aspect ratio even before
+        // the preview host lays out (a 0x0 layer renders black).
+        displayLayer.frame = CGRect(x: 0, y: 0, width: 360, height: 240)
+        if #available(iOS 18.0, *) {
+            // sampleBufferRenderer has its own timing: without a render
+            // synchronizer its timebase is unrelated to the layer's
+            // controlTimebase, so frames stamped from 0 can sit far from
+            // "now" and never display. Drive it with a synchronizer
+            // started at zero, matching the frame-counter PTS.
+            let synchronizer = AVSampleBufferRenderSynchronizer()
+            synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
+            synchronizer.setRate(1, time: .zero)
+            renderSynchronizer = synchronizer
+        }
 
         var timebase: CMTimebase?
         CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
@@ -218,6 +233,9 @@ final class PiPController: NSObject {
                 CMTimebaseSetTime(timebase, time: .zero)
                 CMTimebaseSetRate(timebase, rate: 1)
             }
+            if #available(iOS 18.0, *) {
+                self.renderSynchronizer?.setRate(1, time: .zero)
+            }
             self.flushRemovingImage()
             self.requestFramesWhenReady()
         }
@@ -295,6 +313,7 @@ final class PiPController: NSObject {
         UIGraphicsPushContext(context)
         drawScript(engine: engine, in: context)
         UIGraphicsPopContext()
+        context.flush()
         // Unlock BEFORE enqueue so the display layer / compositor can
         // read the surface immediately.
         CVPixelBufferUnlockBaseAddress(buffer, [])
@@ -320,6 +339,16 @@ final class PiPController: NSObject {
             sampleTiming: &timing,
             sampleBufferOut: &sample)
         guard sampleStatus == noErr, let sample else { return false }
+        // Belt and braces on timing: display this frame immediately,
+        // regardless of any timebase mismatch (layer vs renderer).
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0),
+                                     to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict,
+                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
 
         if renderingFailed {
             flushRemovingImage()
@@ -335,7 +364,7 @@ final class PiPController: NSObject {
         let main: UIColor
         let dim: UIColor
         switch engine.background {
-        case .black: bg = .black; main = .white; dim = UIColor(white: 0.55, alpha: 1)
+        case .black: bg = UIColor(red: 0, green: 0.08, blue: 0.32, alpha: 1); main = .white; // deep blue self-check bg: a black frame now proves pixels never arrived dim = UIColor(white: 0.55, alpha: 1)
         case .gray: bg = UIColor(white: 0.25, alpha: 1); main = .white; dim = UIColor(white: 0.7, alpha: 1)
         case .white: bg = .white; main = .black; dim = UIColor(white: 0.45, alpha: 1)
         }
@@ -399,10 +428,10 @@ final class PiPController: NSObject {
         // Debug strip: frame counter baked into the frame itself.
         let debug = "f\(framesEnqueued)" as NSString
         let debugAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedSystemFont(ofSize: 20, weight: .regular),
+            .font: UIFont.monospacedSystemFont(ofSize: 52, weight: .bold),
             .foregroundColor: UIColor.systemGreen
         ]
-        debug.draw(at: CGPoint(x: 14, y: CGFloat(height) - 30), withAttributes: debugAttrs)
+        debug.draw(at: CGPoint(x: 16, y: 12), withAttributes: debugAttrs)
     }
 }
 
