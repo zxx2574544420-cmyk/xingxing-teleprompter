@@ -1,11 +1,37 @@
 import Foundation
 import Combine
+import CoreGraphics
 
 enum PrompterBackground: String, CaseIterable, Identifiable {
     case transparent = "透明底"
     case black = "黑底"
     case white = "白底"
     var id: String { rawValue }
+}
+
+/// 小窗大小：细长条只露一两行、遮挡最小（默认）；标准/大窗看得多。
+/// preferredContentSize 决定系统窗口尺寸，frameSize 是渲染帧尺寸，
+/// 两者同比例，字幕不拉伸。
+enum WindowSize: String, CaseIterable, Identifiable {
+    case ticker = "细长条"
+    case standard = "标准"
+    case large = "大窗"
+    var id: String { rawValue }
+    var preferredSize: CGSize {
+        switch self {
+        case .ticker: return CGSize(width: 360, height: 90)
+        case .standard: return CGSize(width: 300, height: 200)
+        case .large: return CGSize(width: 360, height: 240)
+        }
+    }
+    var frameSize: (width: Int, height: Int) {
+        switch self {
+        case .ticker: return (960, 240)
+        case .standard: return (720, 480)
+        case .large: return (720, 480)
+        }
+    }
+    var aspect: Double { Double(frameSize.width) / Double(frameSize.height) }
 }
 
 /// 跟读方式：语音跟读（念到哪滚到哪）或匀速滚动。
@@ -29,15 +55,17 @@ final class PrompterEngine: ObservableObject {
     private var snapSpeed: Double = 42
     private var snapBackground: PrompterBackground = .transparent
     private var snapFollowMode: FollowMode = .voice
+    private var snapWindowSize: WindowSize = .ticker
     func renderSnapshot() -> (script: String, fontSize: Double, speed: Double,
-                              background: PrompterBackground, followMode: FollowMode) {
+                              background: PrompterBackground, followMode: FollowMode,
+                              windowSize: WindowSize) {
         stateLock.lock(); defer { stateLock.unlock() }
-        return (snapScript, snapFontSize, snapSpeed, snapBackground, snapFollowMode)
+        return (snapScript, snapFontSize, snapSpeed, snapBackground, snapFollowMode, snapWindowSize)
     }
     private func updateSnapshot() {
         stateLock.lock()
         snapScript = script; snapFontSize = fontSize; snapSpeed = speed
-        snapBackground = background; snapFollowMode = followMode
+        snapBackground = background; snapFollowMode = followMode; snapWindowSize = windowSize
         stateLock.unlock()
     }
 
@@ -63,6 +91,7 @@ final class PrompterEngine: ObservableObject {
     @Published var speed: Double = 42 { didSet { updateSnapshot() } } // points per second in PiP space
     @Published var background: PrompterBackground = .transparent { didSet { updateSnapshot() } }
     @Published var followMode: FollowMode = .voice { didSet { updateSnapshot() } }
+    @Published var windowSize: WindowSize = .ticker { didSet { updateSnapshot() } }
     /// 语音跟读状态/最近识别到的尾巴，显示在界面上让人确认在跟。
     @Published var voiceStatus: String = "语音跟读未启动"
     @Published var isPlaying: Bool = false
@@ -149,7 +178,7 @@ final class PrompterEngine: ObservableObject {
     func skipSentences(_ delta: Int) {
         stateLock.lock(); defer { stateLock.unlock() }
         let lineHeight = fontSize * 1.35
-        let charsPerLine = max(6, Int(620 / (fontSize * 0.95)))
+        let charsPerLine = max(6, Int(Double(windowSize.frameSize.width - 100) / (fontSize * 0.95)))
         var starts: [Double] = []
         var y: Double = 0
         for sentence in sentences {
@@ -243,7 +272,7 @@ final class PrompterEngine: ObservableObject {
     /// 每个归一化字对应的滚动 offset（与 PiP 渲染同一套行布局）。
     private func charOffsets() -> [Double] {
         let lineHeight = fontSize * 1.35
-        let charsPerLine = max(6, Int(620 / (fontSize * 0.95)))
+        let charsPerLine = max(6, Int(Double(windowSize.frameSize.width - 100) / (fontSize * 0.95)))
         var result: [Double] = []
         var lineIndex = 0
         for sentence in sentences {
@@ -269,7 +298,7 @@ final class PrompterEngine: ObservableObject {
     @discardableResult
     func matchRecognized(_ recognized: String) -> Bool {
         stateLock.lock(); defer { stateLock.unlock() }
-        let key = "\(script.hashValue)|\(script.count)|\(fontSize)"
+        let key = "\(script.hashValue)|\(script.count)|\(fontSize)|\(windowSize.frameSize.width)"
         if key != matchCacheKey {
             matchCacheKey = key
             cachedScriptChars = Self.normalizeForMatch(script)

@@ -27,7 +27,7 @@ final class PiPHostView: UIView {
         }
     }
     override var intrinsicContentSize: CGSize {
-        CGSize(width: 360, height: 240)
+        CGSize(width: 360, height: 90)
     }
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -36,7 +36,7 @@ final class PiPHostView: UIView {
         // can never feed back into another layout pass.
         let rect = bounds.width > 1 && bounds.height > 1
             ? bounds
-            : CGRect(x: 0, y: 0, width: 360, height: 240)
+            : CGRect(x: 0, y: 0, width: 360, height: 90)
         guard let displayLayer, displayLayer.frame != rect else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -114,6 +114,7 @@ struct ContentView: View {
             // engine; do not force it here — onAppear can refire
             // (sheet/scene) and would silently undo the user's pick.
             pip.engine = engine
+            pip.applyWindowSize(engine.windowSize)
             // Simulator self-test: launch with -autoStart to begin
             // rendering immediately so the screenshot shows subtitles.
             // Panel stays expanded so the screenshot also shows the UI.
@@ -142,14 +143,12 @@ struct ContentView: View {
     private var preview: some View {
         VStack(spacing: 4) {
             PiPLayerHost(controller: pip)
-                .aspectRatio(3.0 / 2.0, contentMode: .fit)
+                .aspectRatio(engine.windowSize.aspect, contentMode: .fit)
                 .frame(maxWidth: .infinity)
-                // 预览衬底：纯深灰渐变衬字幕（示意相机画面）。
-                // 小窗本身仍是真透明，浮到相机上只剩字幕。
-                .background(
-                    LinearGradient(colors: [Color(white: 0.16), Color(white: 0.08)],
-                                   startPoint: .top, endPoint: .bottom)
-                )
+                // 预览衬底纯黑衬字幕。系统 PiP 窗口自带深色底衬，
+                // 透明底帧的 alpha 会被系统填色（真机已证），
+                // 细长条把遮挡压到最小。
+                .background(Color.black)
                 .cornerRadius(12)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12)
@@ -328,13 +327,29 @@ struct ContentView: View {
                  : "匀速滚动：按下面速度自己滚。")
                 .font(.caption)
                 .foregroundColor(.secondary)
-            // 底色放主面板显眼处：透明底默认，压在相机画面上只见字。
+            // 底色放主面板显眼处。
             Picker("底色", selection: $engine.background) {
                 ForEach(PrompterBackground.allCases) { bg in
                     Text(bg.rawValue).tag(bg)
                 }
             }
             .pickerStyle(.segmented)
+            // 小窗大小显眼可选，默认细长条只露一两行、遮挡最小。
+            Picker("小窗大小", selection: $engine.windowSize) {
+                ForEach(WindowSize.allCases) { size in
+                    Text(size.rawValue).tag(size)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: engine.windowSize) { size in
+                pip.engine = engine
+                pip.applyWindowSize(size)
+            }
+            Text(engine.windowSize == .ticker
+                 ? "细长条：只露一两行，拖到镜头下方遮挡最小。切换大小后重新开始悬浮生效。"
+                 : "切换大小后重新开始悬浮生效，小窗也可双指缩放。")
+                .font(.caption)
+                .foregroundColor(.secondary)
         }
     }
 

@@ -90,8 +90,15 @@ final class PiPController: NSObject, ObservableObject {
 
     weak var engine: PrompterEngine?
 
-    private let width = 720
-    private let height = 480
+    // v20: frame size follows the window-size option (ticker default
+    // 960x240). Mutated on main (applyWindowSize), read on renderQueue;
+    // dimsLock serialises dims + pool + formatDescription swaps.
+    private let dimsLock = NSLock()
+    private var _width = 960
+    private var _height = 240
+    private var width: Int { dimsLock.lock(); defer { dimsLock.unlock() }; return _width }
+    private var height: Int { dimsLock.lock(); defer { dimsLock.unlock() }; return _height }
+    private var currentWindowSize: WindowSize = .ticker
     private let fps: Int32 = 30
 
     private let renderQueue = DispatchQueue(label: "com.xingxing.teleprompter.render", qos: .userInteractive)
@@ -143,11 +150,11 @@ final class PiPController: NSObject, ObservableObject {
         displayLayer.isOpaque = false
         // Non-zero default size so PiP knows the aspect ratio even before
         // the preview host lays out (a 0x0 layer renders black).
-        displayLayer.frame = CGRect(x: 0, y: 0, width: 360, height: 240)
+        displayLayer.frame = CGRect(x: 0, y: 0, width: 360, height: 90)
         callLayer.videoGravity = .resizeAspect
         callLayer.backgroundColor = UIColor.clear.cgColor
         callLayer.isOpaque = false
-        callView.frame = CGRect(x: 0, y: 0, width: 720, height: 480)
+        callView.frame = CGRect(x: 0, y: 0, width: 960, height: 240)
         observeAudioInterruptions()
     }
 
@@ -192,11 +199,9 @@ final class PiPController: NSObject, ObservableObject {
         if pipController == nil,
            AVPictureInPictureController.isPictureInPictureSupported() {
             let callVC = AVPictureInPictureVideoCallViewController()
-            // Window size in points (Zoom sample uses 280x210); the
-            // 720x480 frame buffer is scaled into it.
-            // 300x200 keeps the 3:2 frame ratio inside the system's
-            // PiP window bounds on iPhone (360pt is near full width).
-            callVC.preferredContentSize = CGSize(width: 300, height: 200)
+            // Window size in points from the size option (ticker
+            // 360x90 default); frame buffer scales into it, same ratio.
+            callVC.preferredContentSize = currentWindowSize.preferredSize
             // 透明底必须真透明：callVC/callView 若刷黑，帧再透明
             // PiP 合成出来也是黑底（之前透明底看着像黑底的原因）。
             callVC.view.backgroundColor = .clear
@@ -214,6 +219,7 @@ final class PiPController: NSObject, ObservableObject {
                 callView.topAnchor.constraint(equalTo: callVC.view.topAnchor),
                 callView.bottomAnchor.constraint(equalTo: callVC.view.bottomAnchor)
             ])
+            clearSystemBackdrop(in: callVC.view)
             callViewController = callVC
             let source: AVPictureInPictureController.ContentSource
             if let sourceView {
@@ -236,6 +242,48 @@ final class PiPController: NSObject, ObservableObject {
 
     var isSupported: Bool { pipController != nil }
     var isActive: Bool { pipController?.isPictureInPictureActive ?? false }
+
+    /// v20 透明底查因：帧本身真 alpha（32BGRA premultiplied +
+    /// context.clear），callVC/callView/layer 也全 clear 非不透明，
+    /// 但真机小窗仍是深灰底——系统 PiP 窗口自带底衬材质，alpha
+    /// 区域被它填色，公开 API 无开关。能做的是把 callVC.view 里
+    /// 系统加的底衬子视图背景一并清掉再试；若系统仍填底，
+    /// 细长条把遮挡压到最小。绝不承诺真透明。
+    private func clearSystemBackdrop(in view: UIView) {
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.layer.backgroundColor = UIColor.clear.cgColor
+        view.layer.isOpaque = false
+        for sub in view.subviews where sub !== callView {
+            clearSystemBackdrop(in: sub)
+        }
+    }
+
+    /// 小窗大小切换：preferredContentSize + 帧尺寸/像素池联动。
+    /// PiP 已悬浮时系统未必立刻改窗，重新开始悬浮必生效。
+    func applyWindowSize(_ size: WindowSize) {
+        currentWindowSize = size
+        callViewController?.preferredContentSize = size.preferredSize
+        if let callVC = callViewController { clearSystemBackdrop(in: callVC.view) }
+        let fs = size.frameSize
+        dimsLock.lock()
+        let changed = _width != fs.width || _height != fs.height
+        if changed {
+            _width = fs.width; _height = fs.height
+            pixelBufferPool = nil
+            formatDescription = nil
+        }
+        dimsLock.unlock()
+        if changed {
+            renderQueue.async { [weak self] in
+                guard let self else { return }
+                self.cachedLayoutKey = ""
+                self.flushRemovingImage()
+            }
+            if didSetup { makePixelBufferPool() }
+        }
+        updateDiagnostics()
+    }
 
     // MARK: - Queue API (sampleBufferRenderer on iOS 18+, layer below)
     // The layer queue methods are deprecated from iOS 18 in favour of
@@ -670,7 +718,7 @@ final class PiPController: NSObject, ObservableObject {
             + " 热:\(ProcessInfo.processInfo.thermalState.rawValue)"
             + " 源:\(srcText)"
             + " 跟读:\(engine?.followMode.rawValue ?? "?")/\(recognitionTask != nil ? "识别中" : "未识别")"
-            + " 底:\(engine?.background.rawValue ?? "?")"
+            + " 底:\(engine?.background.rawValue ?? "?") 窗:\(currentWindowSize.rawValue)"
             + " 后台:\(modes) 帧:\(framesEnqueued) 池失败:\(poolFailures)"
             + " 包:\(Bundle.main.bundleIdentifier ?? "?")"
         if !lastError.isEmpty { text += " ⚠️\(lastError)" }
@@ -850,10 +898,11 @@ final class PiPController: NSObject, ObservableObject {
     // MARK: - Pixel buffer pool (IOSurface-backed)
 
     private func makePixelBufferPool() {
+        let w = width, h = height
         let attrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-            kCVPixelBufferWidthKey as String: width,
-            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferWidthKey as String: w,
+            kCVPixelBufferHeightKey as String: h,
             kCVPixelBufferCGImageCompatibilityKey as String: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
             // The key v1/v2 missed: without an IOSurface the system PiP
@@ -871,7 +920,11 @@ final class PiPController: NSObject, ObservableObject {
                                              poolAttrs as CFDictionary,
                                              attrs as CFDictionary, &pool)
         if status == kCVReturnSuccess {
-            pixelBufferPool = pool
+            // Size may have switched mid-creation; never install a
+            // pool whose dimensions no longer match the frame.
+            dimsLock.lock()
+            if _width == w && _height == h { pixelBufferPool = pool }
+            dimsLock.unlock()
         }
     }
 
@@ -985,7 +1038,11 @@ final class PiPController: NSObject, ObservableObject {
     /// Returns false if any step failed (counted as a dropped frame).
     private func renderAndEnqueueFrame() -> Bool {
         guard let engine else { return false }
-        guard let pool = pixelBufferPool else { return false }
+        dimsLock.lock(); let pool0 = pixelBufferPool; dimsLock.unlock()
+        if pool0 == nil { makePixelBufferPool() }
+        dimsLock.lock(); let pool = pixelBufferPool; dimsLock.unlock()
+        guard let pool else { return false }
+        let width = self.width, height = self.height
 
         var pixelBuffer: CVPixelBuffer?
         // Cap in-flight buffers: frames retained by two renderer
@@ -1022,14 +1079,16 @@ final class PiPController: NSObject, ObservableObject {
         // read the surface immediately.
         CVPixelBufferUnlockBaseAddress(buffer, [])
 
-        if formatDescription == nil {
-            var format: CMVideoFormatDescription?
+        dimsLock.lock(); var format = formatDescription; dimsLock.unlock()
+        if format == nil {
+            var made: CMVideoFormatDescription?
             CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
                                                          imageBuffer: buffer,
-                                                         formatDescriptionOut: &format)
-            formatDescription = format
+                                                         formatDescriptionOut: &made)
+            dimsLock.lock(); formatDescription = made; dimsLock.unlock()
+            format = made
         }
-        guard let format = formatDescription else { return false }
+        guard let format else { return false }
 
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: fps),
@@ -1059,6 +1118,7 @@ final class PiPController: NSObject, ObservableObject {
         // v19: read UI-owned fields via the lock-protected snapshot;
         // direct reads raced main-thread writes (String COW race).
         let snap = engine.renderSnapshot()
+        let width = self.width, height = self.height
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
         let main: UIColor
         let dim: UIColor
@@ -1080,7 +1140,7 @@ final class PiPController: NSObject, ObservableObject {
         if engine.countdown > 0 {
             let text = "\(engine.countdown)" as NSString
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.boldSystemFont(ofSize: 160),
+                .font: UIFont.boldSystemFont(ofSize: min(160, CGFloat(height) * 0.6)),
                 .foregroundColor: UIColor.systemOrange
             ]
             let size = text.size(withAttributes: attrs)
@@ -1096,10 +1156,10 @@ final class PiPController: NSObject, ObservableObject {
         // frame was pure waste on the render thread.
         // v19: key by hash+count, not the whole script — interpolating
         // a 20000-char script into a key string copied it 30x/s.
-        let layoutKey = "\(snap.script.hashValue)|\(snap.script.count)|\(snap.fontSize)"
+        let layoutKey = "\(snap.script.hashValue)|\(snap.script.count)|\(snap.fontSize)|\(width)"
         if layoutKey != cachedLayoutKey {
             cachedLayoutKey = layoutKey
-            let charsPerLine = max(6, Int(620 / (fontSize * 0.95)))
+            let charsPerLine = max(6, Int(Double(width - 100) / (fontSize * 0.95)))
             var built: [String] = []
             let separators = CharacterSet(charactersIn: "。！？!?；;\n")
             let sentences = snap.script.components(separatedBy: separators)
@@ -1174,6 +1234,7 @@ final class PiPController: NSObject, ObservableObject {
 
 extension PiPController: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        if let callVC = callViewController { clearSystemBackdrop(in: callVC.view) }
         engine?.status = "小窗开启中…"
         updateDiagnostics()
     }
