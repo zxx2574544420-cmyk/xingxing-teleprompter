@@ -71,27 +71,6 @@ struct PiPLayerHost: UIViewRepresentable {
     static func dismantleUIView(_ uiView: PiPHostView, coordinator: ()) {}
 }
 
-/// 透明预览棋盘格。
-struct Checkerboard: View {
-    var body: some View {
-        Canvas { ctx, size in
-            let cell: CGFloat = 18
-            var y: CGFloat = 0
-            var row = 0
-            while y < size.height {
-                var x: CGFloat = row % 2 == 0 ? 0 : cell
-                while x < size.width {
-                    ctx.fill(Path(CGRect(x: x, y: y, width: cell, height: cell)),
-                             with: .color(Color(white: 0.32)))
-                    x += cell * 2
-                }
-                y += cell
-                row += 1
-            }
-        }
-    }
-}
-
 /// UI 与网页空间版一致的简洁版式：
 /// 顶部显眼「编辑文案」大按钮（字数+首句，点开编辑）→ 跟读方式/滚动速度
 /// → 开始悬浮大按钮 → 悬浮小窗调节（默认折叠）。
@@ -163,12 +142,11 @@ struct ContentView: View {
             PiPLayerHost(controller: pip)
                 .aspectRatio(3.0 / 2.0, contentMode: .fit)
                 .frame(maxWidth: .infinity)
-                // 棋盘格底：透明底时能看出来是真透明，不是黑底。
+                // 预览衬底：纯深灰渐变衬字幕（示意相机画面）。
+                // 小窗本身仍是真透明，浮到相机上只剩字幕。
                 .background(
-                    ZStack {
-                        Color(white: 0.22)
-                        Checkerboard()
-                    }
+                    LinearGradient(colors: [Color(white: 0.16), Color(white: 0.08)],
+                                   startPoint: .top, endPoint: .bottom)
                 )
                 .cornerRadius(12)
                 .overlay(
