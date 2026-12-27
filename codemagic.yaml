@@ -8,6 +8,11 @@ workflows:
     scripts:
       - name: Install XcodeGen
         script: brew install xcodegen
+      - name: Decode app icon
+        script: |
+          base64 -D -i Tools/icon-1024.png.b64 -o Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          sips -g pixelWidth -g pixelHeight Assets.xcassets/AppIcon.appiconset/icon-1024.png
+          test "$(sips -g pixelWidth Assets.xcassets/AppIcon.appiconset/icon-1024.png | awk '/pixelWidth/{print $2}')" = "1024"
       - name: Generate project
         script: xcodegen generate
       - name: Build unsigned
