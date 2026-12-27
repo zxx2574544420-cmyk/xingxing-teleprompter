@@ -12,7 +12,9 @@ struct PiPLayerHost: UIViewRepresentable {
         view.layer.addSublayer(controller.displayLayer)
         return view
     }
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: UIView, context: Context) {
+        controller.displayLayer.frame = uiView.bounds
+    }
 }
 
 struct ContentView: View {
@@ -95,16 +97,24 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
 
                     PiPLayerHost(controller: pip)
-                        .frame(width: 160, height: 107)
+                        .frame(width: 320, height: 213)
                         .cornerRadius(8)
-                    Text("小窗预览")
+                    Text("小窗预览 \(engine.debugInfo)")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
                 .padding()
             }
             .navigationTitle("星星提词器")
-            .onAppear { pip.engine = engine }
+            .onAppear {
+                pip.engine = engine
+                // Simulator self-test: launch with -autoStart to begin
+                // rendering immediately so the screenshot shows subtitles.
+                if ProcessInfo.processInfo.arguments.contains("-autoStart") {
+                    engine.restart()
+                    pip.start()
+                }
+            }
         }
         .navigationViewStyle(.stack)
     }

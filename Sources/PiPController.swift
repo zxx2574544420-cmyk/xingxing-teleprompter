@@ -5,39 +5,63 @@ import UIKit
 /// Call-style Picture in Picture: renders the scrolling script into an
 /// AVSampleBufferDisplayLayer. Unlike a web video PiP, this keeps showing
 /// over the system Camera / Douyin because iOS treats it like a video call.
+///
+/// Rendering follows Apple's sample-buffer PiP pattern:
+/// - pixel buffers come from a CVPixelBufferPool WITH IOSurface backing.
+///   The PiP window is composited by a system process, so buffers without
+///   an IOSurface cannot be read there and the window stays black even
+///   though frames are enqueued (v1/v2 bug).
+/// - frames are only enqueued while the layer `isReadyForMoreMediaData`,
+///   driven by `requestMediaDataWhenReadyOnQueue`.
+/// - PTS is a simple frame counter (frameIndex / 30) against a timebase
+///   that starts at zero with rate 1, so timing can never drift into the
+///   future.
 final class PiPController: NSObject {
     let displayLayer = AVSampleBufferDisplayLayer()
     private var pipController: AVPictureInPictureController?
-    private var renderTimer: Timer?
-    private var lastTick: Date?
     private var silentPlayer: AVAudioPlayer?
     weak var engine: PrompterEngine?
 
     private let width = 720
     private let height = 480
+    private let fps: Int32 = 30
+
+    private let renderQueue = DispatchQueue(label: "com.xingxing.teleprompter.render")
+    private var pixelBufferPool: CVPixelBufferPool?
+    private var formatDescription: CMVideoFormatDescription?
+    private var frameIndex: Int64 = 0
+    private var lastTick: Date?
+    private var rendering = false
+
+    // Debug counters, surfaced in the preview label once a second.
+    private var framesEnqueued = 0
+    private var framesDropped = 0
+    private var lastDebugUpdate = Date()
 
     override init() {
         super.init()
         displayLayer.videoGravity = .resizeAspectFill
+        displayLayer.backgroundColor = UIColor.black.cgColor
+
         var timebase: CMTimebase?
         CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
                                         sourceClock: CMClockGetHostTimeClock(),
                                         timebaseOut: &timebase)
         if let timebase {
-            // Align the timebase with the host clock BEFORE setting the rate.
-            // A fresh timebase starts at time zero while host-clock PTS values
-            // are seconds-since-boot, so frames were scheduled far in the
-            // future and the PiP window stayed black.
-            CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetTime(timebase, time: .zero)
             CMTimebaseSetRate(timebase, rate: 1)
             displayLayer.controlTimebase = timebase
         }
+
+        makePixelBufferPool()
+
         if AVPictureInPictureController.isPictureInPictureSupported() {
             let source = AVPictureInPictureController.ContentSource(
                 sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
             pipController = AVPictureInPictureController(contentSource: source)
             pipController?.delegate = self
             pipController?.requiresLinearPlayback = false
+            pipController?.canStartPictureInPictureAutomaticallyFromInline = true
         }
     }
 
@@ -45,20 +69,17 @@ final class PiPController: NSObject {
     var isActive: Bool { pipController?.isPictureInPictureActive ?? false }
 
     func start() {
-        guard let pipController else {
-            engine?.status = "这台设备不支持画中画"
-            return
-        }
         activateAudioSession()
         startSilentAudio()
-        if let timebase = displayLayer.controlTimebase {
-            CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
-            CMTimebaseSetRate(timebase, rate: 1)
-        }
-        displayLayer.flushAndRemoveImage()
         startRendering()
+        guard let pipController else {
+            // Simulator / unsupported: still render into the preview host
+            // so the self-test screenshot shows the subtitle frames.
+            engine?.status = "此环境不支持画中画，仅预览渲染"
+            return
+        }
         // Give the layer a few frames before asking iOS to float it.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self, !pipController.isPictureInPictureActive else { return }
             pipController.startPictureInPicture()
             self.engine?.status = "悬浮小窗开启中…"
@@ -95,33 +116,109 @@ final class PiPController: NSObject {
         silentPlayer?.play()
     }
 
+    // MARK: - Pixel buffer pool (IOSurface-backed)
+
+    private func makePixelBufferPool() {
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            // The key v1/v2 missed: without an IOSurface the system PiP
+            // compositor cannot read the frame and shows black.
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ]
+        var pool: CVPixelBufferPool?
+        let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil,
+                                             attrs as CFDictionary, &pool)
+        if status == kCVReturnSuccess {
+            pixelBufferPool = pool
+        }
+    }
+
     // MARK: - Rendering
 
     private func startRendering() {
-        guard renderTimer == nil else { return }
-        lastTick = Date()
-        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            self?.renderFrame()
+        renderQueue.async { [weak self] in
+            guard let self, !self.rendering else { return }
+            self.rendering = true
+            self.frameIndex = 0
+            self.lastTick = Date()
+            if let timebase = self.displayLayer.controlTimebase {
+                CMTimebaseSetTime(timebase, time: .zero)
+                CMTimebaseSetRate(timebase, rate: 1)
+            }
+            self.displayLayer.flushAndRemoveImage()
+            self.displayLayer.requestMediaDataWhenReadyOnQueue(self.renderQueue) { [weak self] in
+                self?.pumpFrames()
+            }
         }
-        RunLoop.main.add(timer, forMode: .common)
-        renderTimer = timer
     }
 
-    private func renderFrame() {
-        guard let engine else { return }
+    /// Called on renderQueue whenever the layer wants more media data.
+    /// Enqueues frames at a steady 30fps cadence, only while the layer
+    /// reports it is ready for more.
+    private func pumpFrames() {
+        while displayLayer.isReadyForMoreMediaData {
+            // Pace to 30fps: if the next frame is not due yet, wait for
+            // the layer to ask again instead of flooding it.
+            let now = Date()
+            if let last = lastTick, now.timeIntervalSince(last) < 1.0 / Double(fps) {
+                let wait = 1.0 / Double(fps) - now.timeIntervalSince(last)
+                renderQueue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                    self?.pumpFrames()
+                }
+                return
+            }
+            let dt = min(now.timeIntervalSince(lastTick ?? now), 0.1)
+            lastTick = now
+            DispatchQueue.main.async { [weak self] in
+                self?.engine?.advance(dt: dt)
+            }
+            if renderAndEnqueueFrame() {
+                framesEnqueued += 1
+            } else {
+                framesDropped += 1
+                // Avoid a tight retry loop on persistent failure.
+                renderQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    self?.pumpFrames()
+                }
+                updateDebugIfNeeded()
+                return
+            }
+            updateDebugIfNeeded()
+        }
+    }
+
+    private func updateDebugIfNeeded() {
         let now = Date()
-        let dt = min(now.timeIntervalSince(lastTick ?? now), 0.1)
-        lastTick = now
-        engine.advance(dt: dt)
+        guard now.timeIntervalSince(lastDebugUpdate) >= 1 else { return }
+        lastDebugUpdate = now
+        let statusText: String
+        switch displayLayer.status {
+        case .unknown: statusText = "unknown"
+        case .rendering: statusText = "rendering"
+        case .failed: statusText = "failed:\(displayLayer.error?.localizedDescription ?? "?")"
+        @unknown default: statusText = "?"
+        }
+        let text = "帧 \(framesEnqueued) 丢 \(framesDropped) layer:\(statusText)"
+        DispatchQueue.main.async { [weak self] in
+            self?.engine?.debugInfo = text
+        }
+    }
+
+    /// Draws one frame into a pooled IOSurface buffer and enqueues it.
+    /// Returns false if any step failed (counted as a dropped frame).
+    private func renderAndEnqueueFrame() -> Bool {
+        guard let engine else { return false }
+        guard let pool = pixelBufferPool else { return false }
 
         var pixelBuffer: CVPixelBuffer?
-        let attrs: [String: Any] = [kCVPixelBufferCGImageCompatibilityKey as String: true,
-                                    kCVPixelBufferCGBitmapContextCompatibilityKey as String: true]
-        CVPixelBufferCreate(kCFAllocatorDefault, width, height,
-                            kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pixelBuffer)
-        guard let buffer = pixelBuffer else { return }
+        let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
+        guard poolStatus == kCVReturnSuccess, let buffer = pixelBuffer else { return false }
+
         CVPixelBufferLockBaseAddress(buffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let base = CVPixelBufferGetBaseAddress(buffer),
               let context = CGContext(data: base, width: width, height: height,
                                       bitsPerComponent: 8,
@@ -129,15 +226,47 @@ final class PiPController: NSObject {
                                       space: CGColorSpaceCreateDeviceRGB(),
                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                                         | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { return }
-
+        else {
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            return false
+        }
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: 1, y: -1)
         UIGraphicsPushContext(context)
         drawScript(engine: engine, in: context)
         UIGraphicsPopContext()
+        // Unlock BEFORE enqueue so the display layer / compositor can
+        // read the surface immediately.
+        CVPixelBufferUnlockBaseAddress(buffer, [])
 
-        enqueue(buffer)
+        if formatDescription == nil {
+            var format: CMVideoFormatDescription?
+            CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
+                                                         imageBuffer: buffer,
+                                                         formatDescriptionOut: &format)
+            formatDescription = format
+        }
+        guard let format = formatDescription else { return false }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: fps),
+            presentationTimeStamp: CMTime(value: frameIndex, timescale: fps),
+            decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        let sampleStatus = CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: buffer,
+            formatDescription: format,
+            sampleTiming: &timing,
+            sampleBufferOut: &sample)
+        guard sampleStatus == noErr, let sample else { return false }
+
+        if displayLayer.status == .failed {
+            displayLayer.flushAndRemoveImage()
+        }
+        displayLayer.enqueue(sample)
+        frameIndex += 1
+        return true
     }
 
     private func drawScript(engine: PrompterEngine, in context: CGContext) {
@@ -152,6 +281,11 @@ final class PiPController: NSObject {
         }
         bg.setFill()
         context.fill(rect)
+        // Bright border: if frames reach the window at all, this is
+        // visible even if text drawing ever breaks.
+        UIColor.systemOrange.setStroke()
+        context.setLineWidth(6)
+        context.stroke(rect.insetBy(dx: 3, dy: 3))
 
         if engine.countdown > 0 {
             let text = "\(engine.countdown)" as NSString
@@ -182,7 +316,9 @@ final class PiPController: NSObject {
 
         // Loop back to the top after the last line passes the centre.
         let totalHeight = Double(lines.count) * Double(lineHeight)
-        if engine.offset > totalHeight + Double(height) / 2 { engine.offset = 0 }
+        if engine.offset > totalHeight + Double(height) / 2 {
+            DispatchQueue.main.async { engine.offset = 0 }
+        }
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
@@ -199,42 +335,14 @@ final class PiPController: NSObject {
             (line as NSString).draw(in: CGRect(x: 24, y: y, width: CGFloat(width) - 48, height: lineHeight),
                                     withAttributes: attrs)
         }
-    }
 
-    private func enqueue(_ buffer: CVPixelBuffer) {
-        var format: CMVideoFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
-                                                     imageBuffer: buffer,
-                                                     formatDescriptionOut: &format)
-        guard let format else { return }
-        // PTS must be in the controlTimebase's time, not raw host time.
-        let pts: CMTime
-        if let timebase = displayLayer.controlTimebase {
-            pts = CMTimebaseGetTime(timebase)
-        } else {
-            pts = CMClockGetTime(CMClockGetHostTimeClock())
-        }
-        var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: pts,
-            decodeTimeStamp: .invalid)
-        var sample: CMSampleBuffer?
-        CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
-                                                 imageBuffer: buffer,
-                                                 formatDescription: format,
-                                                 sampleTiming: &timing,
-                                                 sampleBufferOut: &sample)
-        guard let sample else { return }
-        // Show this frame immediately instead of waiting for its PTS.
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
-           CFArrayGetCount(attachments) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(dict,
-                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-        }
-        if displayLayer.status == .failed { displayLayer.flushAndRemoveImage() }
-        displayLayer.enqueue(sample)
+        // Debug strip: frame counter baked into the frame itself.
+        let debug = "f\(framesEnqueued)" as NSString
+        let debugAttrs: [NSAttributedString.Key: Any] = [
+            .font: UIFont.monospacedSystemFont(ofSize: 20, weight: .regular),
+            .foregroundColor: UIColor.systemGreen
+        ]
+        debug.draw(at: CGPoint(x: 14, y: CGFloat(height) - 30), withAttributes: debugAttrs)
     }
 }
 
