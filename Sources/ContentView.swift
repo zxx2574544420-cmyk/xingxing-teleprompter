@@ -1,14 +1,15 @@
 import SwiftUI
 import UIKit
 
-/// Hosts the sample-buffer layer in the hierarchy (tiny, bottom corner)
-/// so iOS can promote it to Picture in Picture.
+/// Hosts the sample-buffer layer in the hierarchy so iOS can promote
+/// it to Picture in Picture. This is also the on-screen preview:
+/// what you see here is exactly what the floating window shows.
 struct PiPLayerHost: UIViewRepresentable {
     let controller: PiPController
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
         view.backgroundColor = .black
-        controller.displayLayer.frame = CGRect(x: 0, y: 0, width: 160, height: 107)
+        controller.displayLayer.frame = CGRect(x: 0, y: 0, width: 320, height: 213)
         view.layer.addSublayer(controller.displayLayer)
         return view
     }
@@ -17,105 +18,360 @@ struct PiPLayerHost: UIViewRepresentable {
     }
 }
 
+/// 跟读方式，与网页空间版一致。原生版暂只做匀速滚动：
+/// 不占麦克风，切原相机时小窗不会被系统停掉。
+enum FollowMode: String, CaseIterable, Identifiable {
+    case voice = "语音跟读"
+    case volume = "音量滚动"
+    case steady = "匀速滚动"
+    var id: String { rawValue }
+}
+
+/// UI 与网页空间版一致的简洁版式：
+/// 顶部显眼「编辑文案」大按钮（字数+首句，点开编辑）→ 跟读方式/滚动速度
+/// → 开始悬浮大按钮 → 悬浮小窗调节（默认折叠）。
+/// 控制区可收起，只留底部把手（▶ 快速开始 + 展开控制）。
+/// 深色简洁，橙色主按钮。渲染链路（v3 IOSurface 修复）不在此文件，未改动。
 struct ContentView: View {
     @StateObject private var engine = PrompterEngine()
     @State private var pip = PiPController()
+    @State private var showEditor = false
+    @State private var panelExpanded = true
+    @State private var adjustExpanded = false
+    @State private var followMode: FollowMode = .steady
+
+    private var firstSentence: String {
+        engine.sentences.first ?? "（暂无文案，点这里编辑）"
+    }
 
     var body: some View {
-        NavigationView {
-            ScrollView {
-                VStack(spacing: 16) {
-                    // 编辑文案放最上面、显眼
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("✏️ 编辑文案")
-                            .font(.title2.bold())
-                            .foregroundColor(.orange)
-                        TextEditor(text: $engine.script)
-                            .font(.title3)
-                            .frame(minHeight: 130)
-                            .padding(8)
-                            .background(Color(.secondarySystemBackground))
-                            .cornerRadius(12)
-                        Text("当前 \(engine.script.count) 字")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
+        ZStack {
+            Color.black.ignoresSafeArea()
+
+            VStack(spacing: 10) {
+                header
+                preview
+                Spacer(minLength: 4)
+                controlPanel
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+        }
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showEditor) { editorSheet }
+        .onAppear {
+            pip.engine = engine
+            // Simulator self-test: launch with -autoStart to begin
+            // rendering immediately so the screenshot shows subtitles.
+            // Panel stays expanded so the screenshot also shows the UI.
+            if ProcessInfo.processInfo.arguments.contains("-autoStart") {
+                engine.restart()
+                pip.start()
+            }
+        }
+    }
+
+    // MARK: - Header + preview
+
+    private var header: some View {
+        HStack {
+            Text("星星提词器")
+                .font(.headline)
+                .foregroundColor(.white)
+            Spacer()
+            Text(engine.status)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private var preview: some View {
+        VStack(spacing: 4) {
+            PiPLayerHost(controller: pip)
+                .aspectRatio(3.0 / 2.0, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .background(Color.black)
+                .cornerRadius(12)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.white.opacity(0.15), lineWidth: 1)
+                )
+            HStack {
+                Text("小窗预览")
+                Spacer()
+                Text(engine.debugInfo)
+            }
+            .font(.caption2)
+            .foregroundColor(.secondary)
+        }
+    }
+
+    // MARK: - Control panel (collapsible, bottom handle)
+
+    private var controlPanel: some View {
+        VStack(spacing: 0) {
+            handleBar
+            if panelExpanded {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        editScriptButton
+                        followModeRow
+                        speedRow
+                        startButton
+                        adjustSection
                     }
+                    .padding(.horizontal, 2)
+                    .padding(.bottom, 10)
+                }
+                .frame(maxHeight: 470)
+            }
+        }
+        .padding(.horizontal, 12)
+        .background(Color.white.opacity(0.07))
+        .cornerRadius(18)
+        .padding(.bottom, 8)
+        .animation(.easeInOut(duration: 0.22), value: panelExpanded)
+    }
 
-                    Button {
-                        pip.engine = engine
-                        engine.restart()
-                        pip.start()
-                    } label: {
-                        Text(engine.pipActive ? "小窗已悬浮，切相机去拍" : "▶ 开始悬浮小窗")
-                            .font(.title3.bold())
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
+    /// 底部把手：点按或上下滑收起/展开控制区。
+    /// 收起后只留这一行：▶ 快速开始 + 展开控制。
+    private var handleBar: some View {
+        HStack(spacing: 12) {
+            if !panelExpanded {
+                Button {
+                    startFloating(collapsePanel: false)
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.body.bold())
+                        .foregroundColor(.white)
+                        .frame(width: 40, height: 32)
+                        .background(Color.orange)
+                        .cornerRadius(9)
+                }
+                Text(engine.pipActive ? "小窗已悬浮，切相机去拍" : "展开控制")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Capsule()
+                .fill(Color.white.opacity(0.35))
+                .frame(width: 44, height: 5)
+            Spacer()
+            if !panelExpanded {
+                // Balance the quick-start button so the handle stays centred.
+                Color.clear.frame(width: 40, height: 32)
+            }
+        }
+        .frame(height: 36)
+        .contentShape(Rectangle())
+        .onTapGesture { panelExpanded.toggle() }
+        .gesture(
+            DragGesture(minimumDistance: 18)
+                .onEnded { value in
+                    if value.translation.height > 24 {
+                        panelExpanded = false
+                    } else if value.translation.height < -24 {
+                        panelExpanded = true
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
+                }
+        )
+    }
 
-                    HStack(spacing: 12) {
-                        Button(engine.isPlaying ? "⏸ 暂停" : "▶ 继续") { engine.togglePlay() }
-                            .frame(maxWidth: .infinity)
-                        Button("⏪ 回退一句") { engine.skipSentences(-1) }
-                            .frame(maxWidth: .infinity)
-                        Button("前进一句 ⏩") { engine.skipSentences(1) }
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .font(.body.bold())
+    // MARK: - 编辑文案大按钮（顶部、显眼，字数+首句，点开编辑）
 
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack {
-                            Text("字号")
-                            Slider(value: $engine.fontSize, in: 28...72, step: 2)
-                            Text("\(Int(engine.fontSize))").frame(width: 36)
-                        }
-                        HStack {
-                            Text("速度")
-                            Slider(value: $engine.speed, in: 12...110, step: 2)
-                            Text("\(Int(engine.speed))").frame(width: 36)
-                        }
-                        Picker("底色", selection: $engine.background) {
-                            ForEach(PrompterBackground.allCases) { bg in
-                                Text(bg.rawValue).tag(bg)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                    }
-                    .padding()
-                    .background(Color(.secondarySystemBackground))
-                    .cornerRadius(12)
-
-                    Text(engine.status)
-                        .font(.callout)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-
-                    Text("用法：点开始悬浮 → 小窗浮起后切到原相机/抖音 → 照着念。字幕只在你屏幕上，不会录进视频。小窗可拖动、双指缩放，⏪⏩跳句、⏸暂停。")
+    private var editScriptButton: some View {
+        Button {
+            showEditor = true
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text("✏️ 编辑文案")
+                        .font(.title3.bold())
+                        .foregroundColor(.orange)
+                    Spacer()
+                    Text("\(engine.script.count) 字")
                         .font(.footnote)
                         .foregroundColor(.secondary)
-
-                    PiPLayerHost(controller: pip)
-                        .frame(width: 320, height: 213)
-                        .cornerRadius(8)
-                    Text("小窗预览 \(engine.debugInfo)")
-                        .font(.caption)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.bold())
                         .foregroundColor(.secondary)
                 }
-                .padding()
+                Text(firstSentence)
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .navigationTitle("星星提词器")
-            .onAppear {
-                pip.engine = engine
-                // Simulator self-test: launch with -autoStart to begin
-                // rendering immediately so the screenshot shows subtitles.
-                if ProcessInfo.processInfo.arguments.contains("-autoStart") {
-                    engine.restart()
-                    pip.start()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Color.orange.opacity(0.14))
+            .cornerRadius(14)
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(Color.orange.opacity(0.55), lineWidth: 1.5)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var editorSheet: some View {
+        NavigationView {
+            VStack(alignment: .leading, spacing: 10) {
+                TextEditor(text: $engine.script)
+                    .font(.title3)
+                    .padding(8)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(12)
+                Text("当前 \(engine.script.count) 字")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                Spacer()
+            }
+            .padding()
+            .background(Color.black.ignoresSafeArea())
+            .navigationTitle("编辑文案")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showEditor = false }
+                        .font(.body.bold())
+                        .foregroundColor(.orange)
                 }
             }
         }
         .navigationViewStyle(.stack)
+        .preferredColorScheme(.dark)
+        .presentationDetents([.medium, .large])
+    }
+
+    // MARK: - 跟读方式 / 滚动速度
+
+    private var followModeRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("跟读方式", selection: $followMode) {
+                ForEach(FollowMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: followMode) { mode in
+                if mode != .steady {
+                    engine.status = "原生版暂只匀速滚动，不占麦克风、切相机不黑"
+                }
+            }
+            if followMode != .steady {
+                Text("原生版暂只匀速滚动（不占麦克风，切原相机小窗不黑），已按匀速走。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private var speedRow: some View {
+        HStack(spacing: 10) {
+            Text("滚动速度")
+                .font(.subheadline)
+                .foregroundColor(.white)
+            Slider(value: $engine.speed, in: 12...110, step: 2)
+                .tint(.orange)
+            Text("\(Int(engine.speed))")
+                .font(.subheadline.monospacedDigit())
+                .foregroundColor(.secondary)
+                .frame(width: 34, alignment: .trailing)
+        }
+    }
+
+    // MARK: - 开始悬浮大按钮
+
+    private var startButton: some View {
+        Button {
+            startFloating(collapsePanel: true)
+        } label: {
+            Text(engine.pipActive ? "小窗已悬浮，切相机去拍" : "▶ 开始悬浮小窗")
+                .font(.title3.bold())
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 15)
+                .background(Color.orange)
+                .cornerRadius(14)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func startFloating(collapsePanel: Bool) {
+        pip.engine = engine
+        engine.restart()
+        pip.start()
+        if collapsePanel {
+            // 手动开始后收起控制区，只留底部把手，方便切相机。
+            panelExpanded = false
+        }
+    }
+
+    // MARK: - 悬浮小窗调节（默认折叠）
+
+    private var adjustSection: some View {
+        DisclosureGroup(isExpanded: $adjustExpanded) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Text("小窗字号")
+                        .font(.subheadline)
+                    Slider(value: $engine.fontSize, in: 28...72, step: 2)
+                        .tint(.orange)
+                    Text("\(Int(engine.fontSize))")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+                HStack(spacing: 10) {
+                    Text("小窗速度")
+                        .font(.subheadline)
+                    Slider(value: $engine.speed, in: 12...110, step: 2)
+                        .tint(.orange)
+                    Text("\(Int(engine.speed))")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+                Picker("底色", selection: $engine.background) {
+                    ForEach(PrompterBackground.allCases) { bg in
+                        Text(bg.rawValue).tag(bg)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                HStack(spacing: 10) {
+                    Button("⏪ 回退一句") { engine.skipSentences(-1) }
+                        .frame(maxWidth: .infinity)
+                    Button(engine.isPlaying ? "⏸ 暂停" : "▶ 继续") { engine.togglePlay() }
+                        .frame(maxWidth: .infinity)
+                    Button("前进一句 ⏩") { engine.skipSentences(1) }
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .font(.subheadline.bold())
+                .tint(.orange)
+
+                Text("调试：\(engine.debugInfo)")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                Text("用法：点开始悬浮 → 小窗浮起后切到原相机/抖音 → 照着念。字幕只在你屏幕上，不会录进视频。小窗可拖动、双指缩放，⏪⏩跳句、⏸暂停。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .padding(.top, 10)
+        } label: {
+            Text("悬浮小窗调节")
+                .font(.subheadline.bold())
+                .foregroundColor(.white)
+        }
+        .tint(.orange)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.white.opacity(0.05))
+        .cornerRadius(12)
     }
 }
