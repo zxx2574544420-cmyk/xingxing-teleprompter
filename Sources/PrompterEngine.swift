@@ -52,7 +52,7 @@ final class PrompterEngine: ObservableObject {
     let stateLock = NSRecursiveLock()
     private var snapScript = ""
     private var snapFontSize: Double = 56
-    private var snapSpeed: Double = 42
+    private var snapSpeed: Double = 1.0
     private var snapBackground: PrompterBackground = .transparent
     private var snapFollowMode: FollowMode = .voice
     private var snapWindowSize: WindowSize = .standard
@@ -88,7 +88,7 @@ final class PrompterEngine: ObservableObject {
         }
     }
     @Published var fontSize: Double = 56 { didSet { updateSnapshot() } }
-    @Published var speed: Double = 42 { didSet { updateSnapshot() } } // points per second in PiP space
+    @Published var speed: Double = 1.0 { didSet { updateSnapshot() } } // v26 倍速 0–2.0，1.0=42pt/s
     @Published var background: PrompterBackground = .transparent { didSet { updateSnapshot() } }
     @Published var followMode: FollowMode = .voice { didSet { updateSnapshot() } }
     @Published var windowSize: WindowSize = .standard { didSet { updateSnapshot() } }
@@ -244,7 +244,7 @@ final class PrompterEngine: ObservableObject {
             }
             // v25 没念别自己动：爬行兜底已去掉，没识别到就不滚动。
         } else {
-            offset += snapSpeed * dt
+            offset += 42 * snapSpeed * dt // 倍速，0=不动
         }
     }
 
