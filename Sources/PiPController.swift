@@ -24,6 +24,11 @@ final class PiPController: NSObject {
                                         sourceClock: CMClockGetHostTimeClock(),
                                         timebaseOut: &timebase)
         if let timebase {
+            // Align the timebase with the host clock BEFORE setting the rate.
+            // A fresh timebase starts at time zero while host-clock PTS values
+            // are seconds-since-boot, so frames were scheduled far in the
+            // future and the PiP window stayed black.
+            CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
             CMTimebaseSetRate(timebase, rate: 1)
             displayLayer.controlTimebase = timebase
         }
@@ -46,7 +51,11 @@ final class PiPController: NSObject {
         }
         activateAudioSession()
         startSilentAudio()
-        displayLayer.flush()
+        if let timebase = displayLayer.controlTimebase {
+            CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(timebase, rate: 1)
+        }
+        displayLayer.flushAndRemoveImage()
         startRendering()
         // Give the layer a few frames before asking iOS to float it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -198,9 +207,16 @@ final class PiPController: NSObject {
                                                      imageBuffer: buffer,
                                                      formatDescriptionOut: &format)
         guard let format else { return }
+        // PTS must be in the controlTimebase's time, not raw host time.
+        let pts: CMTime
+        if let timebase = displayLayer.controlTimebase {
+            pts = CMTimebaseGetTime(timebase)
+        } else {
+            pts = CMClockGetTime(CMClockGetHostTimeClock())
+        }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 30),
-            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            presentationTimeStamp: pts,
             decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
         CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
@@ -209,7 +225,15 @@ final class PiPController: NSObject {
                                                  sampleTiming: &timing,
                                                  sampleBufferOut: &sample)
         guard let sample else { return }
-        if displayLayer.status == .failed { displayLayer.flush() }
+        // Show this frame immediately instead of waiting for its PTS.
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(dict,
+                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        }
+        if displayLayer.status == .failed { displayLayer.flushAndRemoveImage() }
         displayLayer.enqueue(sample)
     }
 }
@@ -236,7 +260,9 @@ extension PiPController: AVPictureInPictureSampleBufferPlaybackDelegate {
     }
     func pictureInPictureControllerIsPlaybackPaused(
         _ controller: AVPictureInPictureController) -> Bool {
-        !(engine?.isPlaying ?? false)
+        // Never report paused: during the countdown / pause we still render
+        // frames, and a paused report makes iOS freeze the PiP window.
+        false
     }
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
