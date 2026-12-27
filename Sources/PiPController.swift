@@ -21,6 +21,9 @@ final class PiPController: NSObject, ObservableObject {
     let displayLayer = AVSampleBufferDisplayLayer()
     private var pipController: AVPictureInPictureController?
     private var renderSynchronizer: AVSampleBufferRenderSynchronizer?
+    /// Below iOS 18 only. Kept here so no code ever reads or writes
+    /// `displayLayer.controlTimebase` on the iOS 18+ synchronizer path.
+    private var legacyTimebase: CMTimebase?
     private var silentPlayer: AVAudioPlayer?
     weak var engine: PrompterEngine?
 
@@ -59,10 +62,13 @@ final class PiPController: NSObject, ObservableObject {
     private var didSetup = false
 
     /// One-time, deferred setup. Exactly ONE timing owner:
-    /// - iOS 18+: sampleBufferRenderer joins a render synchronizer and
-    ///   the layer's controlTimebase is left nil.
+    /// - iOS 18+: sampleBufferRenderer joins a render synchronizer.
+    ///   `controlTimebase` is never touched on this path — not even
+    ///   setting it to nil. v5 did exactly that after addRenderer and
+    ///   crashed in setupIfNeeded with NSInternalInconsistencyException
+    ///   ("control timebase can not be changed after ... added to a
+    ///   synchronizer"), confirmed by the simulator self-test log.
     /// - below iOS 18: layer controlTimebase, no synchronizer.
-    /// Mixing both is what crashed v4 at launch.
     private func setupIfNeeded() {
         guard !didSetup else { return }
         didSetup = true
@@ -72,7 +78,6 @@ final class PiPController: NSObject, ObservableObject {
             synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
             synchronizer.setRate(0, time: .zero)
             renderSynchronizer = synchronizer
-            displayLayer.controlTimebase = nil
         } else {
             var timebase: CMTimebase?
             CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
@@ -81,6 +86,7 @@ final class PiPController: NSObject, ObservableObject {
             if let timebase {
                 CMTimebaseSetTime(timebase, time: .zero)
                 CMTimebaseSetRate(timebase, rate: 0)
+                legacyTimebase = timebase
                 displayLayer.controlTimebase = timebase
             }
         }
@@ -109,8 +115,9 @@ final class PiPController: NSObject, ObservableObject {
     // `displayLayer.sampleBufferRenderer`; the old Swift name
     // `requestMediaDataWhenReadyOnQueue(_:usingBlock:)` no longer compiles.
     // Deployment target is iOS 16, so route through these helpers.
-    // `controlTimebase` stays on the layer: the renderer's `timebase` is
-    // read-only (changing it needs a render synchronizer).
+    // Timing: iOS 18+ is owned solely by the render synchronizer;
+    // below iOS 18 by `legacyTimebase`. Never touch
+    // `displayLayer.controlTimebase` on the synchronizer path.
 
     private func requestFramesWhenReady() {
         if #available(iOS 18.0, *) {
@@ -254,7 +261,7 @@ final class PiPController: NSObject, ObservableObject {
             // Reset whichever single timing owner setupIfNeeded chose.
             if #available(iOS 18.0, *) {
                 self.renderSynchronizer?.setRate(1, time: .zero)
-            } else if let timebase = self.displayLayer.controlTimebase {
+            } else if let timebase = self.legacyTimebase {
                 CMTimebaseSetTime(timebase, time: .zero)
                 CMTimebaseSetRate(timebase, rate: 1)
             }
