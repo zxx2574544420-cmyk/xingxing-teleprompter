@@ -9,7 +9,7 @@ enum PrompterBackground: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// 小窗大小：细长条只露一两行、遮挡最小（默认）；标准/大窗看得多。
+/// 小窗大小：标准为默认大小；细长条只露一两行、遮挡最小，是可选项；大窗看得多。
 /// preferredContentSize 决定系统窗口尺寸，frameSize 是渲染帧尺寸，
 /// 两者同比例，字幕不拉伸。
 enum WindowSize: String, CaseIterable, Identifiable {
@@ -55,7 +55,7 @@ final class PrompterEngine: ObservableObject {
     private var snapSpeed: Double = 42
     private var snapBackground: PrompterBackground = .transparent
     private var snapFollowMode: FollowMode = .voice
-    private var snapWindowSize: WindowSize = .ticker
+    private var snapWindowSize: WindowSize = .standard
     func renderSnapshot() -> (script: String, fontSize: Double, speed: Double,
                               background: PrompterBackground, followMode: FollowMode,
                               windowSize: WindowSize) {
@@ -91,7 +91,7 @@ final class PrompterEngine: ObservableObject {
     @Published var speed: Double = 42 { didSet { updateSnapshot() } } // points per second in PiP space
     @Published var background: PrompterBackground = .transparent { didSet { updateSnapshot() } }
     @Published var followMode: FollowMode = .voice { didSet { updateSnapshot() } }
-    @Published var windowSize: WindowSize = .ticker { didSet { updateSnapshot() } }
+    @Published var windowSize: WindowSize = .standard { didSet { updateSnapshot() } }
     /// 语音跟读状态/最近识别到的尾巴，显示在界面上让人确认在跟。
     @Published var voiceStatus: String = "语音跟读未启动"
     @Published var isPlaying: Bool = false

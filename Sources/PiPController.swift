@@ -90,15 +90,15 @@ final class PiPController: NSObject, ObservableObject {
 
     weak var engine: PrompterEngine?
 
-    // v20: frame size follows the window-size option (ticker default
-    // 960x240). Mutated on main (applyWindowSize), read on renderQueue;
+    // v21: frame size follows the window-size option (standard default
+    // 720x480; ticker is an option, not the default). Mutated on main (applyWindowSize), read on renderQueue;
     // dimsLock serialises dims + pool + formatDescription swaps.
     private let dimsLock = NSLock()
-    private var _width = 960
-    private var _height = 240
+    private var _width = 720
+    private var _height = 480
     private var width: Int { dimsLock.lock(); defer { dimsLock.unlock() }; return _width }
     private var height: Int { dimsLock.lock(); defer { dimsLock.unlock() }; return _height }
-    private var currentWindowSize: WindowSize = .ticker
+    private var currentWindowSize: WindowSize = .standard
     private let fps: Int32 = 30
 
     private let renderQueue = DispatchQueue(label: "com.xingxing.teleprompter.render", qos: .userInteractive)
@@ -150,11 +150,11 @@ final class PiPController: NSObject, ObservableObject {
         displayLayer.isOpaque = false
         // Non-zero default size so PiP knows the aspect ratio even before
         // the preview host lays out (a 0x0 layer renders black).
-        displayLayer.frame = CGRect(x: 0, y: 0, width: 360, height: 90)
+        displayLayer.frame = CGRect(x: 0, y: 0, width: 300, height: 200)
         callLayer.videoGravity = .resizeAspect
         callLayer.backgroundColor = UIColor.clear.cgColor
         callLayer.isOpaque = false
-        callView.frame = CGRect(x: 0, y: 0, width: 960, height: 240)
+        callView.frame = CGRect(x: 0, y: 0, width: 720, height: 480)
         observeAudioInterruptions()
     }
 
@@ -199,8 +199,8 @@ final class PiPController: NSObject, ObservableObject {
         if pipController == nil,
            AVPictureInPictureController.isPictureInPictureSupported() {
             let callVC = AVPictureInPictureVideoCallViewController()
-            // Window size in points from the size option (ticker
-            // 360x90 default); frame buffer scales into it, same ratio.
+            // Window size in points from the size option (standard
+            // 300x200 default); frame buffer scales into it, same ratio.
             callVC.preferredContentSize = currentWindowSize.preferredSize
             // 透明底必须真透明：callVC/callView 若刷黑，帧再透明
             // PiP 合成出来也是黑底（之前透明底看着像黑底的原因）。
@@ -220,6 +220,7 @@ final class PiPController: NSObject, ObservableObject {
                 callView.bottomAnchor.constraint(equalTo: callVC.view.bottomAnchor)
             ])
             clearSystemBackdrop(in: callVC.view)
+            callVC.view.alpha = currentBackground == .transparent ? 0.6 : 1.0
             callViewController = callVC
             let source: AVPictureInPictureController.ContentSource
             if let sourceView {
@@ -257,6 +258,17 @@ final class PiPController: NSObject, ObservableObject {
         for sub in view.subviews where sub !== callView {
             clearSystemBackdrop(in: sub)
         }
+    }
+
+    // v21 transparent attempt: frame alpha alone is filled by the
+    // system PiP backdrop. The remaining public lever is the alpha
+    // of the whole call content view, which the system may composite
+    // over the app behind. Text dims with it, so keep it moderate
+    // (0.6) and rely on heavy font + shadow. Black/white = opaque.
+    private var currentBackground: PrompterBackground = .transparent
+    func applyBackground(_ bg: PrompterBackground) {
+        currentBackground = bg
+        callViewController?.view.alpha = bg == .transparent ? 0.6 : 1.0
     }
 
     /// 小窗大小切换：preferredContentSize + 帧尺寸/像素池联动。
@@ -1128,6 +1140,15 @@ final class PiPController: NSObject, ObservableObject {
         context.clear(rect)
         switch snap.background {
         case .transparent:
+            // v21: system PiP window fills frame alpha with its own
+            // dark backdrop (device-proven), so a fully clear frame
+            // just looks dark grey. Semi-transparent black fill +
+            // callVC.view.alpha (applyBackground) is the closest
+            // public-API approximation: if the system composites
+            // the content view over the camera, the window goes
+            // translucent; if it does not, this reads as a soft
+            // dark backing that keeps white/orange text readable.
+            UIColor.black.withAlphaComponent(0.35).setFill(); context.fill(rect)
             main = .white; dim = UIColor(white: 0.85, alpha: 1)
         case .black:
             UIColor.black.setFill(); context.fill(rect)
@@ -1234,7 +1255,10 @@ final class PiPController: NSObject, ObservableObject {
 
 extension PiPController: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        if let callVC = callViewController { clearSystemBackdrop(in: callVC.view) }
+        if let callVC = callViewController {
+            clearSystemBackdrop(in: callVC.view)
+            callVC.view.alpha = currentBackground == .transparent ? 0.6 : 1.0
+        }
         engine?.status = "小窗开启中…"
         updateDiagnostics()
     }

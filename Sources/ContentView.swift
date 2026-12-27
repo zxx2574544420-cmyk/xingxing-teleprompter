@@ -115,6 +115,7 @@ struct ContentView: View {
             // (sheet/scene) and would silently undo the user's pick.
             pip.engine = engine
             pip.applyWindowSize(engine.windowSize)
+            pip.applyBackground(engine.background)
             // Simulator self-test: launch with -autoStart to begin
             // rendering immediately so the screenshot shows subtitles.
             // Panel stays expanded so the screenshot also shows the UI.
@@ -334,7 +335,16 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
-            // 小窗大小显眼可选，默认细长条只露一两行、遮挡最小。
+            .onChange(of: engine.background) { bg in
+                pip.engine = engine
+                pip.applyBackground(bg)
+            }
+            if engine.background == .transparent {
+                Text("系统小窗不能全透明，透明底已做半透明，字幕照样看得清。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            // 小窗大小显眼可选，默认标准；细长条只露一两行、遮挡最小。
             Picker("小窗大小", selection: $engine.windowSize) {
                 ForEach(WindowSize.allCases) { size in
                     Text(size.rawValue).tag(size)
