@@ -150,6 +150,11 @@ struct ContentView: View {
             }
             .font(.caption2)
             .foregroundColor(.secondary)
+            Text(engine.diagnostics)
+                .font(.caption2)
+                .foregroundColor(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

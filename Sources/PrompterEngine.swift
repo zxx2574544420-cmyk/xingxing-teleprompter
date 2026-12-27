@@ -18,6 +18,7 @@ final class PrompterEngine: ObservableObject {
     @Published var pipActive: Bool = false
     @Published var status: String = "编辑文案后点开始悬浮"
     @Published var debugInfo: String = "帧 0"
+    @Published var diagnostics: String = "诊断：点开始悬浮后显示"
 
     /// Scroll offset in points, advanced by the PiP render timer.
     var offset: Double = 0

@@ -48,6 +48,16 @@ final class PiPController: NSObject, ObservableObject {
     /// `displayLayer.controlTimebase` on the iOS 18+ synchronizer path.
     private var legacyTimebase: CMTimebase?
     private var silentPlayer: AVAudioPlayer?
+    /// Real microphone capture (buffers discarded). A silent playback
+    /// player alone does NOT make iOS treat this as an active call:
+    /// when Camera starts, the playback session is interrupted, the
+    /// app suspends, frames stop and the PiP window vanishes (v8).
+    /// Known teleprompter apps that float over Camera keep an actual
+    /// input running (voice-follow), which is what survives.
+    private let audioEngine = AVAudioEngine()
+    private var micCaptureRunning = false
+    private var lastError = ""
+
     weak var engine: PrompterEngine?
 
     private let width = 720
@@ -128,10 +138,19 @@ final class PiPController: NSObject, ObservableObject {
         if pipController == nil,
            AVPictureInPictureController.isPictureInPictureSupported() {
             let callVC = AVPictureInPictureVideoCallViewController()
-            callVC.preferredContentSize = CGSize(width: width, height: height)
-            callView.frame = CGRect(x: 0, y: 0, width: width, height: height)
-            callView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            // Window size in points (Zoom sample uses 280x210); the
+            // 720x480 frame buffer is scaled into it.
+            callVC.preferredContentSize = CGSize(width: 360, height: 240)
+            callVC.view.backgroundColor = .black
+            callVC.view.bounds = CGRect(x: 0, y: 0, width: 360, height: 240)
+            callView.translatesAutoresizingMaskIntoConstraints = false
             callVC.view.addSubview(callView)
+            NSLayoutConstraint.activate([
+                callView.leadingAnchor.constraint(equalTo: callVC.view.leadingAnchor),
+                callView.trailingAnchor.constraint(equalTo: callVC.view.trailingAnchor),
+                callView.topAnchor.constraint(equalTo: callVC.view.topAnchor),
+                callView.bottomAnchor.constraint(equalTo: callVC.view.bottomAnchor)
+            ])
             callViewController = callVC
             let source: AVPictureInPictureController.ContentSource
             if let sourceView {
@@ -232,9 +251,27 @@ final class PiPController: NSObject, ObservableObject {
 
     func start() {
         setupIfNeeded()
+        // Mic permission must be granted BEFORE activating a
+        // playAndRecord/videoChat session, otherwise iOS does not
+        // treat the app as being in a call and Camera kills the PiP.
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if !granted {
+                    self.lastError = "麦克风权限没给，切相机小窗会被收掉，去设置里打开"
+                    self.engine?.status = self.lastError
+                }
+                self.beginFloating()
+            }
+        }
+    }
+
+    private func beginFloating() {
         activateAudioSession()
+        startMicCapture()
         startSilentAudio()
         startRendering()
+        updateDiagnostics()
         guard let pipController else {
             // Simulator / unsupported: still render into the preview host
             // so the self-test screenshot shows the subtitle frames.
@@ -261,9 +298,14 @@ final class PiPController: NSObject, ObservableObject {
         // Info.plist). The old .playback/.moviePlayback marks the app
         // as media playback, and iOS hides that PiP over Camera.
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .videoChat,
-                                 options: [.defaultToSpeaker, .allowBluetooth])
-        try? session.setActive(true)
+        do {
+            try session.setCategory(.playAndRecord, mode: .videoChat,
+                                    options: [.defaultToSpeaker, .allowBluetooth])
+            try session.setActive(true)
+        } catch {
+            lastError = "音频会话失败：\(error.localizedDescription)"
+            engine?.status = lastError
+        }
     }
 
     /// Camera/Douyin taking the mic interrupts our session; when the
@@ -278,7 +320,62 @@ final class PiPController: NSObject, ObservableObject {
                   AVAudioSession.InterruptionType(rawValue: raw) == .ended
             else { return }
             self.activateAudioSession()
+            self.startMicCapture()
             self.startSilentAudio()
+            self.updateDiagnostics()
+        }
+        NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine, queue: .main) { [weak self] _ in
+            guard let self, self.micCaptureRunning else { return }
+            self.startMicCapture()
+        }
+    }
+
+    /// Start (or restart) real input capture; buffers are discarded.
+    private func startMicCapture() {
+        let input = audioEngine.inputNode
+        input.removeTap(onBus: 0)
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 else {
+            lastError = "麦克风输入不可用（权限或设备）"
+            return
+        }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in }
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+            micCaptureRunning = true
+        } catch {
+            micCaptureRunning = false
+            lastError = "麦克风采集没启动：\(error.localizedDescription)"
+            engine?.status = lastError
+        }
+    }
+
+    /// One-line diagnostic shown under the preview at all times, so a
+    /// failure is visible instead of guessed: PiP state, audio
+    /// session, mic permission/capture, background modes, last error.
+    func updateDiagnostics() {
+        let session = AVAudioSession.sharedInstance()
+        let modes = (Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes")
+                     as? [String])?.joined(separator: "+") ?? "无"
+        let perm: String
+        switch session.recordPermission {
+        case .granted: perm = "已授权"
+        case .denied: perm = "被拒绝"
+        case .undetermined: perm = "未询问"
+        @unknown default: perm = "?"
+        }
+        let pipState = pipController == nil ? "未建"
+            : (pipController!.isPictureInPictureActive ? "悬浮中" : "已建未浮")
+        var text = "PiP:\(pipState) 支持:\(AVPictureInPictureController.isPictureInPictureSupported() ? "是" : "否")"
+            + " 音频:\(session.category.rawValue)/\(session.mode.rawValue)"
+            + " 麦克风:\(perm)/\(micCaptureRunning ? "采集中" : "未采集")"
+            + " 后台:\(modes) 帧:\(framesEnqueued)"
+        if !lastError.isEmpty { text += " ⚠️\(lastError)" }
+        DispatchQueue.main.async { [weak self] in
+            self?.engine?.diagnostics = text
         }
     }
 
@@ -385,6 +482,7 @@ final class PiPController: NSObject, ObservableObject {
         guard now.timeIntervalSince(lastDebugUpdate) >= 1 else { return }
         lastDebugUpdate = now
         let text = "帧 \(framesEnqueued) 丢 \(framesDropped) layer:\(renderingStatusText)"
+        updateDiagnostics()
         DispatchQueue.main.async { [weak self] in
             self?.engine?.debugInfo = text
         }
@@ -533,17 +631,28 @@ final class PiPController: NSObject, ObservableObject {
 }
 
 extension PiPController: AVPictureInPictureControllerDelegate {
+    func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        engine?.status = "小窗开启中…"
+        updateDiagnostics()
+    }
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
         engine?.pipActive = true
         engine?.status = "小窗已悬浮，切相机/抖音照着念"
+        updateDiagnostics()
+    }
+    func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        updateDiagnostics()
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         engine?.pipActive = false
         engine?.status = "小窗已关闭"
+        updateDiagnostics()
     }
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     failedToStartPictureInPictureWithError error: Error) {
-        engine?.status = "小窗没打开，再点一次开始悬浮"
+        lastError = "小窗启动失败：\(error.localizedDescription)"
+        engine?.status = lastError
+        updateDiagnostics()
     }
 }
 

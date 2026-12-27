@@ -21,6 +21,9 @@ workflows:
           cp -R build/Build/Products/Release-iphoneos/Teleprompter.app Payload/
           zip -r Teleprompter-unsigned.ipa Payload
           ls -lh Teleprompter-unsigned.ipa
+          echo "=== IPA Info.plist check (background modes + mic usage) ==="
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" Payload/Teleprompter.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" Payload/Teleprompter.app/Info.plist
       - name: Simulator self-test screenshot
         script: |
           set -ex
@@ -73,7 +76,9 @@ workflows:
             cp "$(pwd)/sim.png" "$CM_BUILD_DIR/sim.png" || true
             cp "$(pwd)/sim-launch.png" "$CM_BUILD_DIR/sim-launch.png" || true
           fi
-          ls -lh sim.png sim-launch.png "$CM_BUILD_DIR/sim.png" || true
+          echo "=== sim.png evidence ==="
+          ls -lh sim.png sim-launch.png
+          md5 sim.png
     artifacts:
       - Teleprompter-unsigned.ipa
       - sim.png
