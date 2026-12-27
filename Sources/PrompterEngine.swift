@@ -36,7 +36,9 @@ final class PrompterEngine: ObservableObject {
         countdown = 3
         isPlaying = false
         status = "倒计时 3 秒后开始滚动"
-        countdownTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+        // v14: .common mode so the countdown keeps ticking during
+        // scroll tracking and right after switching apps.
+        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             self.countdown -= 1
             if self.countdown <= 0 {
@@ -45,6 +47,8 @@ final class PrompterEngine: ObservableObject {
                 self.status = "滚动中，切到相机也能看"
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        countdownTimer = timer
     }
 
     func togglePlay() {

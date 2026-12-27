@@ -69,7 +69,7 @@ final class PiPController: NSObject, ObservableObject {
     private let height = 480
     private let fps: Int32 = 30
 
-    private let renderQueue = DispatchQueue(label: "com.xingxing.teleprompter.render")
+    private let renderQueue = DispatchQueue(label: "com.xingxing.teleprompter.render", qos: .userInteractive)
     private var pixelBufferPool: CVPixelBufferPool?
     private var formatDescription: CMVideoFormatDescription?
     private var frameIndex: Int64 = 0
@@ -81,6 +81,17 @@ final class PiPController: NSObject, ObservableObject {
     private var floatingWanted = false
     private var startFailureCount = 0
     private var diagnosticsTimer: Timer?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var poolFailures = 0
+    // v14 layout/attr caches (renderQueue only): drawScript used to
+    // re-split the script, rebuild fonts/paragraph/shadow and create a
+    // colour space on EVERY frame at 30fps.
+    private var cachedLayoutKey = ""
+    private var cachedLines: [String] = []
+    private var cachedTotalHeight: Double = 0
+    private var cachedAttrsKey = ""
+    private var cachedAttrs: [String: [NSAttributedString.Key: Any]] = [:]
+    private static let colorSpace = CGColorSpaceCreateDeviceRGB()
 
     // Debug counters, surfaced in the preview label once a second.
     private var framesEnqueued = 0
@@ -291,8 +302,39 @@ final class PiPController: NSObject, ObservableObject {
         }
     }
 
+    /// v14 fallback assertion for the switch-to-Camera transition:
+    /// if the audio session is interrupted before PiP is established,
+    /// iOS may suspend us in the gap. A background task only buys
+    /// ~30s (renewed by the watchdog while floating is wanted); the
+    /// real keep-alive remains mic capture + call-style PiP.
+    private func renewBackgroundTask() {
+        let remaining = UIApplication.shared.backgroundTimeRemaining
+        guard backgroundTask == .invalid || remaining < 20 else { return }
+        let old = backgroundTask
+        backgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "teleprompter-floating") { [weak self] in
+            guard let self, self.backgroundTask != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(self.backgroundTask)
+            self.backgroundTask = .invalid
+        }
+        if old != .invalid { UIApplication.shared.endBackgroundTask(old) }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    /// Called from ContentView scenePhase changes.
+    func sceneDidChange(background: Bool) {
+        if background && floatingWanted { renewBackgroundTask() }
+        updateDiagnostics()
+    }
+
     private func beginFloating() {
         floatingWanted = true
+        renewBackgroundTask()
         activateAudioSession()
         startMicCapture()
         startSilentAudio()
@@ -314,6 +356,7 @@ final class PiPController: NSObject, ObservableObject {
 
     func stop() {
         floatingWanted = false
+        endBackgroundTask()
         pipController?.stopPictureInPicture()
     }
 
@@ -466,6 +509,13 @@ final class PiPController: NSObject, ObservableObject {
     /// failure is visible instead of guessed: PiP state, audio
     /// session, mic permission/capture, background modes, last error.
     func updateDiagnostics() {
+        // v14: called from renderQueue (updateDebugIfNeeded) but reads
+        // UIKit (applicationState, sourceView window/bounds/alpha).
+        // UIKit off the main thread is undefined and can stall.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.updateDiagnostics() }
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         let modes = (Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes")
                      as? [String])?.joined(separator: "+") ?? "无"
@@ -510,7 +560,7 @@ final class PiPController: NSObject, ObservableObject {
             + " 低电:\(ProcessInfo.processInfo.isLowPowerModeEnabled ? "是" : "否")"
             + " 热:\(ProcessInfo.processInfo.thermalState.rawValue)"
             + " 源:\(srcText)"
-            + " 后台:\(modes) 帧:\(framesEnqueued)"
+            + " 后台:\(modes) 帧:\(framesEnqueued) 池失败:\(poolFailures)"
             + " 包:\(Bundle.main.bundleIdentifier ?? "?")"
         if !lastError.isEmpty { text += " ⚠️\(lastError)" }
         DispatchQueue.main.async { [weak self] in
@@ -522,8 +572,10 @@ final class PiPController: NSObject, ObservableObject {
     /// Camera the old event-driven line was stale and proved nothing.
     private func startDiagnosticsTimer() {
         guard diagnosticsTimer == nil else { return }
-        diagnosticsTimer = Timer.scheduledTimer(withTimeInterval: 1.0,
-                                                repeats: true) { [weak self] _ in
+        // v14: .common mode — a default-mode timer stalls during
+        // scroll tracking / modal presentation, exactly when the
+        // watchdog is needed.
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self else { return }
             // v13 watchdog: if the system stopped the engine/player in
             // background (no notification, or one we missed) and no
@@ -533,8 +585,12 @@ final class PiPController: NSObject, ObservableObject {
                 if !self.audioEngine.isRunning { self.startMicCapture() }
                 if self.silentPlayer?.isPlaying != true { self.startSilentAudio() }
             }
+            self.renewBackgroundTask()
             self.updateDiagnostics()
         }
+        timer.tolerance = 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        diagnosticsTimer = timer
     }
 
     private func startSilentAudio() {
@@ -574,8 +630,15 @@ final class PiPController: NSObject, ObservableObject {
             // compositor cannot read the frame and shows black.
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
         ]
+        // v14: preallocate a few buffers; allocation is capped at
+        // enqueue time (see renderAndEnqueueFrame) so a backed-up
+        // renderer queue cannot force unbounded IOSurface allocation.
+        let poolAttrs: [String: Any] = [
+            kCVPixelBufferPoolMinimumBufferCountKey as String: 6
+        ]
         var pool: CVPixelBufferPool?
-        let status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nil,
+        let status = CVPixelBufferPoolCreate(kCFAllocatorDefault,
+                                             poolAttrs as CFDictionary,
                                              attrs as CFDictionary, &pool)
         if status == kCVReturnSuccess {
             pixelBufferPool = pool
@@ -605,7 +668,7 @@ final class PiPController: NSObject, ObservableObject {
             // another app; the timer keeps offering frames whenever
             // the layer is ready (pumpFrames itself paces to 30fps).
             let timer = DispatchSource.makeTimerSource(queue: self.renderQueue)
-            timer.schedule(deadline: .now() + 0.1, repeating: 1.0 / 30.0)
+            timer.schedule(deadline: .now() + 0.1, repeating: 1.0 / 30.0, leeway: .milliseconds(3))
             timer.setEventHandler { [weak self] in self?.pumpFrames() }
             timer.resume()
             self.pumpTimer = timer
@@ -652,9 +715,10 @@ final class PiPController: NSObject, ObservableObject {
             }
             let dt = min(now.timeIntervalSince(lastTick ?? now), 0.1)
             lastTick = now
-            DispatchQueue.main.async { [weak self] in
-                self?.engine?.advance(dt: dt)
-            }
+            // v14: offset is not @Published; advancing it here avoids
+            // flooding the main queue 30x/s (a blocked main thread
+            // used to stall scrolling while frames kept rendering).
+            engine?.advance(dt: dt)
             if renderAndEnqueueFrame() {
                 framesEnqueued += 1
             } else {
@@ -688,15 +752,24 @@ final class PiPController: NSObject, ObservableObject {
         guard let pool = pixelBufferPool else { return false }
 
         var pixelBuffer: CVPixelBuffer?
-        let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer)
-        guard poolStatus == kCVReturnSuccess, let buffer = pixelBuffer else { return false }
+        // Cap in-flight buffers: frames retained by two renderer
+        // queues + the compositor otherwise exhaust the pool into
+        // fresh IOSurface allocations (slow, memory growth). Over the
+        // cap we drop this frame instead of allocating.
+        let aux: [String: Any] = [kCVPixelBufferPoolAllocationThresholdKey as String: 10]
+        let poolStatus = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+            kCFAllocatorDefault, pool, aux as CFDictionary, &pixelBuffer)
+        guard poolStatus == kCVReturnSuccess, let buffer = pixelBuffer else {
+            poolFailures += 1
+            return false
+        }
 
         CVPixelBufferLockBaseAddress(buffer, [])
         guard let base = CVPixelBufferGetBaseAddress(buffer),
               let context = CGContext(data: base, width: width, height: height,
                                       bitsPerComponent: 8,
                                       bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      space: Self.colorSpace,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue
                                         | CGBitmapInfo.byteOrder32Little.rawValue)
         else {
@@ -780,42 +853,60 @@ final class PiPController: NSObject, ObservableObject {
 
         let fontSize = CGFloat(engine.fontSize)
         let lineHeight = fontSize * 1.35
-        let charsPerLine = max(6, Int(660 / (fontSize * 0.95)))
-        var lines: [String] = []
-        for sentence in engine.sentences {
-            var rest = sentence
-            while !rest.isEmpty {
-                lines.append(String(rest.prefix(charsPerLine)))
-                rest = String(rest.dropFirst(charsPerLine))
+        // v14: cache line layout; re-splitting the whole script every
+        // frame was pure waste on the render thread.
+        let layoutKey = "\(engine.script)|\(engine.fontSize)"
+        if layoutKey != cachedLayoutKey {
+            cachedLayoutKey = layoutKey
+            let charsPerLine = max(6, Int(660 / (fontSize * 0.95)))
+            var built: [String] = []
+            for sentence in engine.sentences {
+                var rest = sentence
+                while !rest.isEmpty {
+                    built.append(String(rest.prefix(charsPerLine)))
+                    rest = String(rest.dropFirst(charsPerLine))
+                }
+                built.append("") // gap between sentences
             }
-            lines.append("") // gap between sentences
+            cachedLines = built.isEmpty ? ["（先编辑文案）"] : built
+            cachedTotalHeight = Double(cachedLines.count) * Double(lineHeight)
         }
-        if lines.isEmpty { lines = ["（先编辑文案）"] }
-
-        // Loop back to the top after the last line passes the centre.
-        let totalHeight = Double(lines.count) * Double(lineHeight)
+        let lines = cachedLines
+        let totalHeight = cachedTotalHeight
         if engine.offset > totalHeight + Double(height) / 2 {
-            DispatchQueue.main.async { engine.offset = 0 }
+            engine.offset = 0
         }
 
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
+        // v14: cache the three attribute sets (current/dim/main);
+        // building UIFont + NSShadow (blur) per line per frame was
+        // the main draw cost.
+        let attrsKey = "\(engine.fontSize)|\(engine.background.rawValue)"
+        if attrsKey != cachedAttrsKey {
+            cachedAttrsKey = attrsKey
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.alignment = .center
+            func makeAttrs(_ color: UIColor) -> [NSAttributedString.Key: Any] {
+                let shadow = NSShadow()
+                shadow.shadowColor = engine.background == .white
+                    ? UIColor(white: 0, alpha: 0.25) : UIColor(white: 0, alpha: 0.85)
+                shadow.shadowOffset = CGSize(width: 0, height: 2)
+                shadow.shadowBlurRadius = 4
+                return [.font: UIFont.boldSystemFont(ofSize: fontSize),
+                        .foregroundColor: color,
+                        .paragraphStyle: paragraph,
+                        .shadow: shadow]
+            }
+            cachedAttrs = ["current": makeAttrs(.systemOrange),
+                           "dim": makeAttrs(dim),
+                           "main": makeAttrs(main)]
+        }
         let centerY = CGFloat(height) / 2
         for (index, line) in lines.enumerated() where !line.isEmpty {
             let y = centerY + CGFloat(index) * lineHeight - CGFloat(engine.offset) - lineHeight / 2
             guard y > -lineHeight, y < CGFloat(height) + lineHeight else { continue }
             let isCurrent = abs(y + lineHeight / 2 - centerY) < lineHeight / 2
-            let shadow = NSShadow()
-            shadow.shadowColor = engine.background == .white
-                ? UIColor(white: 0, alpha: 0.25) : UIColor(white: 0, alpha: 0.85)
-            shadow.shadowOffset = CGSize(width: 0, height: 2)
-            shadow.shadowBlurRadius = 4
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: UIFont.boldSystemFont(ofSize: fontSize),
-                .foregroundColor: isCurrent ? UIColor.systemOrange : (y < centerY ? dim : main),
-                .paragraphStyle: paragraph,
-                .shadow: shadow
-            ]
+            guard let attrs = cachedAttrs[isCurrent ? "current" : (y < centerY ? "dim" : "main")]
+            else { continue }
             (line as NSString).draw(in: CGRect(x: 24, y: y, width: CGFloat(width) - 48, height: lineHeight),
                                     withAttributes: attrs)
         }

@@ -86,6 +86,7 @@ enum FollowMode: String, CaseIterable, Identifiable {
 /// 深色简洁，橙色主按钮。渲染链路（v3 IOSurface 修复）不在此文件，未改动。
 struct ContentView: View {
     @StateObject private var engine = PrompterEngine()
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var pip = PiPController()
     @State private var showEditor = false
     @State private var panelExpanded = true
@@ -110,6 +111,12 @@ struct ContentView: View {
             .padding(.top, 8)
         }
         .preferredColorScheme(.dark)
+        .onChange(of: scenePhase) { phase in
+            // v14: entering background renews the fallback background
+            // task and refreshes diagnostics; returning refreshes the
+            // diagnostic line so it is not stale after Camera.
+            pip.sceneDidChange(background: phase == .background)
+        }
         .sheet(isPresented: $showEditor) { editorSheet }
         .onAppear {
             pip.engine = engine
