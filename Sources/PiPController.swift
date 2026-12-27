@@ -101,6 +101,12 @@ final class PiPController: NSObject, ObservableObject {
     private var lastTick: Date?
     private var rendering = false
     private var pumpTimer: DispatchSourceTimer?
+    // v19: single-flight guard for pumpFrames scheduling. Every pump
+    // that found the next frame not due scheduled ANOTHER asyncAfter
+    // chain, and the 30fps timer kept adding chains — after a minute
+    // thousands of chains were firing just to check the clock.
+    private var pumpScheduled = false
+    private var pipRetryGeneration = 0
     private var interruptionCount = 0
     private var interruptionActive = false
     private var floatingWanted = false
@@ -253,10 +259,14 @@ final class PiPController: NSObject, ObservableObject {
     }
 
     private var readyForMoreMediaData: Bool {
+        // Either layer draining is enough to produce a frame; if the
+        // call layer stalls (PiP not up yet) the preview must not
+        // freeze, and vice versa.
         if #available(iOS 18.0, *) {
             return callLayer.sampleBufferRenderer.isReadyForMoreMediaData
+                || displayLayer.sampleBufferRenderer.isReadyForMoreMediaData
         }
-        return callLayer.isReadyForMoreMediaData
+        return callLayer.isReadyForMoreMediaData || displayLayer.isReadyForMoreMediaData
     }
 
     private func flushRemovingImage() {
@@ -303,13 +313,20 @@ final class PiPController: NSObject, ObservableObject {
         // flips it to .failed and can stall the shared synchronizer,
         // freezing/killing the PiP window. Call layer always gets the
         // frame; preview only while it is actually draining.
+        // v19: call layer gets the same ready-guard as preview. It
+        // used to be enqueued blindly; while PiP is not up its queue
+        // can fill, flip to .failed and stall the shared synchronizer.
         if #available(iOS 18.0, *) {
-            callLayer.sampleBufferRenderer.enqueue(sample)
+            if callLayer.sampleBufferRenderer.isReadyForMoreMediaData {
+                callLayer.sampleBufferRenderer.enqueue(sample)
+            }
             if displayLayer.sampleBufferRenderer.isReadyForMoreMediaData {
                 displayLayer.sampleBufferRenderer.enqueue(sample)
             }
         } else {
-            callLayer.enqueue(sample)
+            if callLayer.isReadyForMoreMediaData {
+                callLayer.enqueue(sample)
+            }
             if displayLayer.isReadyForMoreMediaData {
                 displayLayer.enqueue(sample)
             }
@@ -405,19 +422,42 @@ final class PiPController: NSObject, ObservableObject {
         // v10: retry until PiP is actually possible/active instead of
         // one blind start call (a start while not possible fails
         // silently and the user sees "no window at all").
-        startPiPWithRetry(attempt: 0)
+        pipRetryGeneration += 1
+        startPiPWithRetry(attempt: 0, generation: pipRetryGeneration)
     }
 
     func stop() {
-        floatingWanted = false
-        speechWanted = false
-        stopSpeechRecognition()
-        endBackgroundTask()
+        pipRetryGeneration += 1
+        stopKeepAlive()
         pipController?.stopPictureInPicture()
     }
 
-    private func startPiPWithRetry(attempt: Int) {
-        guard let pipController, !pipController.isPictureInPictureActive else { return }
+    /// v19: when the user closes the PiP window (didStop) or stop()
+    /// is called, actually release the mic/speech/session. Before,
+    /// floatingWanted stayed true forever: the watchdog kept the
+    /// microphone capturing and the session alive indefinitely after
+    /// the window was gone — battery drain and a privacy problem
+    /// (orange mic dot with no window). Rendering continues so the
+    /// inline preview stays live.
+    private func stopKeepAlive() {
+        floatingWanted = false
+        speechWanted = false
+        stopSpeechRecognition()
+        if audioEngine.isRunning { audioEngine.stop() }
+        audioEngine.inputNode.removeTap(onBus: 0)
+        micCaptureRunning = false
+        silentPlayer?.stop()
+        endBackgroundTask()
+        try? AVAudioSession.sharedInstance().setActive(
+            false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func startPiPWithRetry(attempt: Int, generation: Int) {
+        // v19: generation token — repeated start taps / failure
+        // retries used to stack concurrent retry chains all calling
+        // startPictureInPicture.
+        guard generation == pipRetryGeneration, floatingWanted,
+              let pipController, !pipController.isPictureInPictureActive else { return }
         // Video-call PiP requires the source view to be in a window,
         // visible and non-transparent at start time; starting while
         // detached fails silently. Wait for readiness like possible.
@@ -433,7 +473,7 @@ final class PiPController: NSObject, ObservableObject {
         }
         if attempt < 20 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.startPiPWithRetry(attempt: attempt + 1)
+                self?.startPiPWithRetry(attempt: attempt + 1, generation: generation)
             }
         } else {
             lastError = "小窗启动不了（possible/源视图未就绪），看诊断行"
@@ -720,30 +760,38 @@ final class PiPController: NSObject, ObservableObject {
             request.requiresOnDeviceRecognition = true
         }
         if let engine {
-            request.contextualStrings = engine.sentences
+            // v19: cap contextual strings — a 20000-char script is
+            // hundreds of sentences; feeding them all bloats every
+            // recognition task creation. First 100, truncated.
+            request.contextualStrings = engine.sentences.prefix(100).map {
+                String($0.prefix(60))
+            }
         }
         setRequest(request)
         recognitionTask = speechRecognizer.recognitionTask(with: request) { [weak self] result, error in
-            guard let self, generation == self.speechGeneration else { return }
-            if let result {
-                self.speechBackoff = 0.4
-                let text = result.bestTranscription.formattedString
-                DispatchQueue.main.async {
-                    guard let engine = self.engine else { return }
-                    if engine.matchRecognized(text) {
+            // v19: this handler runs on an unspecified queue; all
+            // speech state (generation/backoff/task) is main-thread
+            // owned. Hop first, then touch anything.
+            let text = result?.bestTranscription.formattedString
+            let isFinal = result?.isFinal ?? false
+            let hadError = error != nil
+            let wasOnDevice = request.requiresOnDeviceRecognition
+            DispatchQueue.main.async {
+                guard let self, generation == self.speechGeneration else { return }
+                if let text {
+                    self.speechBackoff = 0.4
+                    if let engine = self.engine, engine.matchRecognized(text) {
                         engine.voiceStatus = "跟读中：…\(String(text.suffix(12)))"
                     }
+                    if isFinal {
+                        self.restartSpeechSoon()
+                        return
+                    }
                 }
-                if result.isFinal {
+                if hadError {
+                    if wasOnDevice { self.speechTriedOnDevice = true }
                     self.restartSpeechSoon()
-                    return
                 }
-            }
-            if error != nil {
-                if request.requiresOnDeviceRecognition {
-                    self.speechTriedOnDevice = true
-                }
-                self.restartSpeechSoon()
             }
         }
         engine?.voiceStatus = "语音跟读中，照着念"
@@ -882,6 +930,17 @@ final class PiPController: NSObject, ObservableObject {
         }
     }
 
+    private func schedulePump(after delay: TimeInterval) {
+        // renderQueue only. One pending wake-up at a time, ever.
+        guard !pumpScheduled else { return }
+        pumpScheduled = true
+        renderQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.pumpScheduled = false
+            self.pumpFrames()
+        }
+    }
+
     private func pumpFrames() {
         resyncClockIfDrifted()
         while readyForMoreMediaData {
@@ -889,10 +948,7 @@ final class PiPController: NSObject, ObservableObject {
             // the layer to ask again instead of flooding it.
             let now = Date()
             if let last = lastTick, now.timeIntervalSince(last) < 1.0 / Double(fps) {
-                let wait = 1.0 / Double(fps) - now.timeIntervalSince(last)
-                renderQueue.asyncAfter(deadline: .now() + wait) { [weak self] in
-                    self?.pumpFrames()
-                }
+                schedulePump(after: 1.0 / Double(fps) - now.timeIntervalSince(last))
                 return
             }
             let dt = min(now.timeIntervalSince(lastTick ?? now), 0.1)
@@ -906,9 +962,7 @@ final class PiPController: NSObject, ObservableObject {
             } else {
                 framesDropped += 1
                 // Avoid a tight retry loop on persistent failure.
-                renderQueue.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                    self?.pumpFrames()
-                }
+                schedulePump(after: 0.1)
                 updateDebugIfNeeded()
                 return
             }
@@ -1002,6 +1056,9 @@ final class PiPController: NSObject, ObservableObject {
     }
 
     private func drawScript(engine: PrompterEngine, in context: CGContext) {
+        // v19: read UI-owned fields via the lock-protected snapshot;
+        // direct reads raced main-thread writes (String COW race).
+        let snap = engine.renderSnapshot()
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
         let main: UIColor
         let dim: UIColor
@@ -1009,7 +1066,7 @@ final class PiPController: NSObject, ObservableObject {
         // filling gives a truly transparent frame. If the PiP window
         // composites over black, white/orange text stays readable.
         context.clear(rect)
-        switch engine.background {
+        switch snap.background {
         case .transparent:
             main = .white; dim = UIColor(white: 0.85, alpha: 1)
         case .black:
@@ -1033,16 +1090,22 @@ final class PiPController: NSObject, ObservableObject {
             return
         }
 
-        let fontSize = CGFloat(engine.fontSize)
+        let fontSize = CGFloat(snap.fontSize)
         let lineHeight = fontSize * 1.35
         // v14: cache line layout; re-splitting the whole script every
         // frame was pure waste on the render thread.
-        let layoutKey = "\(engine.script)|\(engine.fontSize)"
+        // v19: key by hash+count, not the whole script — interpolating
+        // a 20000-char script into a key string copied it 30x/s.
+        let layoutKey = "\(snap.script.hashValue)|\(snap.script.count)|\(snap.fontSize)"
         if layoutKey != cachedLayoutKey {
             cachedLayoutKey = layoutKey
-            let charsPerLine = max(6, Int(660 / (fontSize * 0.95)))
+            let charsPerLine = max(6, Int(620 / (fontSize * 0.95)))
             var built: [String] = []
-            for sentence in engine.sentences {
+            let separators = CharacterSet(charactersIn: "。！？!?；;\n")
+            let sentences = snap.script.components(separatedBy: separators)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            for sentence in sentences {
                 var rest = sentence
                 while !rest.isEmpty {
                     built.append(String(rest.prefix(charsPerLine)))
@@ -1055,18 +1118,16 @@ final class PiPController: NSObject, ObservableObject {
         }
         let lines = cachedLines
         let totalHeight = cachedTotalHeight
-        if engine.offset > totalHeight + Double(height) / 2 {
-            engine.offset = 0
-            // Loop back to top: voice position must reset too or
-            // matching stays pinned at the end and never advances.
-            engine.voiceTargetOffset = 0
-            engine.voiceMatchedCount = 0
-        }
+        // Loop back to top: voice position must reset too or
+        // matching stays pinned at the end and never advances.
+        engine.resetLoopIfNeeded(totalHeight: totalHeight,
+                                 viewportHeight: Double(height))
+        let offset = engine.currentOffset()
 
         // v14: cache the three attribute sets (current/dim/main);
         // building UIFont + NSShadow (blur) per line per frame was
         // the main draw cost.
-        let attrsKey = "\(engine.fontSize)|\(engine.background.rawValue)"
+        let attrsKey = "\(snap.fontSize)|\(snap.background.rawValue)"
         if attrsKey != cachedAttrsKey {
             cachedAttrsKey = attrsKey
             let paragraph = NSMutableParagraphStyle()
@@ -1074,7 +1135,7 @@ final class PiPController: NSObject, ObservableObject {
             func makeAttrs(_ color: UIColor) -> [NSAttributedString.Key: Any] {
                 let shadow = NSShadow()
                 // 透明底压在相机画面上：重阴影 + 描边保证任何底色可读。
-                shadow.shadowColor = engine.background == .white
+                shadow.shadowColor = snap.background == .white
                     ? UIColor(white: 0, alpha: 0.18) : UIColor(white: 0, alpha: 0.75)
                 shadow.shadowOffset = CGSize(width: 0, height: 1)
                 shadow.shadowBlurRadius = 2
@@ -1090,8 +1151,16 @@ final class PiPController: NSObject, ObservableObject {
                            "main": makeAttrs(main)]
         }
         let centerY = CGFloat(height) / 2
-        for (index, line) in lines.enumerated() where !line.isEmpty {
-            let y = centerY + CGFloat(index) * lineHeight - CGFloat(engine.offset) - lineHeight / 2
+        // v19: only iterate the visible window — enumerating every
+        // line of a 20000-char script (thousands) 30x/s just to skip
+        // off-screen ones is wasted render-thread work.
+        let firstVisible = max(0, Int((offset - Double(height)) / Double(lineHeight)))
+        let lastVisible = min(lines.count,
+                              Int((offset + Double(height)) / Double(lineHeight)) + 2)
+        guard firstVisible < lastVisible else { return }
+        for index in firstVisible..<lastVisible where !lines[index].isEmpty {
+            let line = lines[index]
+            let y = centerY + CGFloat(index) * lineHeight - CGFloat(offset) - lineHeight / 2
             guard y > -lineHeight, y < CGFloat(height) + lineHeight else { continue }
             let isCurrent = abs(y + lineHeight / 2 - centerY) < lineHeight / 2
             guard let attrs = cachedAttrs[isCurrent ? "current" : (y < centerY ? "dim" : "main")]
@@ -1122,6 +1191,10 @@ extension PiPController: AVPictureInPictureControllerDelegate {
         // v11: reset start-retry budget so the next start() can retry;
         // rendering keeps running for the inline preview.
         startFailureCount = 0
+        // v19: window gone = release mic/speech/session (see
+        // stopKeepAlive). Next start() re-acquires everything.
+        pipRetryGeneration += 1
+        stopKeepAlive()
         updateDiagnostics()
     }
     /// v11: samples (DeltaChat, ARTC) all implement restore; without
@@ -1139,9 +1212,11 @@ extension PiPController: AVPictureInPictureControllerDelegate {
         // v11: a failed start was previously terminal. Retry a few
         // times (source view may not have been in a window yet).
         startFailureCount += 1
-        if startFailureCount <= 5 {
+        if startFailureCount <= 5 && floatingWanted {
+            pipRetryGeneration += 1
+            let generation = pipRetryGeneration
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                self?.startPiPWithRetry(attempt: 0)
+                self?.startPiPWithRetry(attempt: 0, generation: generation)
             }
         }
     }

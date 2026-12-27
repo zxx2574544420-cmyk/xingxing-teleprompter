@@ -110,7 +110,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showEditor) { editorSheet }
         .onAppear {
-            engine.background = .transparent
+            // Default background is already .transparent in the
+            // engine; do not force it here — onAppear can refire
+            // (sheet/scene) and would silently undo the user's pick.
             pip.engine = engine
             // Simulator self-test: launch with -autoStart to begin
             // rendering immediately so the screenshot shows subtitles.
@@ -368,6 +370,13 @@ struct ContentView: View {
     }
 
     private func startFloating(collapsePanel: Bool) {
+        // 空文案别悬浮：小窗只有占位字、跟读无从匹配，
+        // 直接打开编辑页让用户粘贴。
+        if engine.script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            panelExpanded = true
+            showEditor = true
+            return
+        }
         pip.engine = engine
         engine.restart()
         pip.start()

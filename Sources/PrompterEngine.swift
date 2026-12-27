@@ -16,11 +16,53 @@ enum FollowMode: String, CaseIterable, Identifiable {
 }
 
 final class PrompterEngine: ObservableObject {
-    @Published var script: String = ""
-    @Published var fontSize: Double = 56
-    @Published var speed: Double = 42          // points per second in PiP space
-    @Published var background: PrompterBackground = .transparent
-    @Published var followMode: FollowMode = .voice
+    // v19: script/font/background/speed/followMode are written on the
+    // main thread (UI) and read on the render queue (drawScript /
+    // advance). Concurrent String read/write is a data race that can
+    // crash, so the render side reads a lock-protected snapshot that
+    // didSet keeps current. offset/voice fields are touched by both
+    // threads too (skip/match on main, advance/loop-reset on render);
+    // stateLock (recursive: match -> state update) serialises them.
+    let stateLock = NSRecursiveLock()
+    private var snapScript = ""
+    private var snapFontSize: Double = 56
+    private var snapSpeed: Double = 42
+    private var snapBackground: PrompterBackground = .transparent
+    private var snapFollowMode: FollowMode = .voice
+    func renderSnapshot() -> (script: String, fontSize: Double, speed: Double,
+                              background: PrompterBackground, followMode: FollowMode) {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return (snapScript, snapFontSize, snapSpeed, snapBackground, snapFollowMode)
+    }
+    private func updateSnapshot() {
+        stateLock.lock()
+        snapScript = script; snapFontSize = fontSize; snapSpeed = speed
+        snapBackground = background; snapFollowMode = followMode
+        stateLock.unlock()
+    }
+
+    @Published var script: String = "" {
+        didSet {
+            // 超长文案截断：几万字粘进来会让布局/匹配每帧 O(n)，
+            // TextEditor 本身也卡。20000 字够念一小时以上。
+            if script.count > 20000 { script = String(script.prefix(20000)) }
+            // 文案换了跟读位置必须重置，否则 voiceMatchedCount 可能
+            // 超过新文案长度，匹配窗口永远为空、跟读钉死不动。
+            if script != oldValue {
+                stateLock.lock()
+                voiceMatchedCount = 0
+                voiceTargetOffset = 0
+                lastVoiceMatchAt = .distantPast
+                stateLock.unlock()
+                matchCacheKey = ""
+            }
+            updateSnapshot()
+        }
+    }
+    @Published var fontSize: Double = 56 { didSet { updateSnapshot() } }
+    @Published var speed: Double = 42 { didSet { updateSnapshot() } } // points per second in PiP space
+    @Published var background: PrompterBackground = .transparent { didSet { updateSnapshot() } }
+    @Published var followMode: FollowMode = .voice { didSet { updateSnapshot() } }
     /// 语音跟读状态/最近识别到的尾巴，显示在界面上让人确认在跟。
     @Published var voiceStatus: String = "语音跟读未启动"
     @Published var isPlaying: Bool = false
@@ -39,6 +81,12 @@ final class PrompterEngine: ObservableObject {
     var voiceMatchedCount: Int = 0
     var lastVoiceMatchAt = Date.distantPast
     private var countdownTimer: Timer?
+    // v19: matchRecognized fires on every partial result (several/s);
+    // re-normalising the whole script + rebuilding charOffsets each
+    // time is O(n) per call. Cache keyed by script hash+count+font.
+    private var matchCacheKey = ""
+    private var cachedScriptChars: [Character] = []
+    private var cachedCharOffsets: [Double] = []
 
     var sentences: [String] {
         let separators = CharacterSet(charactersIn: "。！？!?；;\n")
@@ -74,22 +122,43 @@ final class PrompterEngine: ObservableObject {
     }
 
     func restart() {
+        stateLock.lock()
         offset = 0
         voiceTargetOffset = 0
         voiceMatchedCount = 0
+        stateLock.unlock()
         startCountdownThenPlay()
+    }
+
+    func currentOffset() -> Double {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return offset
+    }
+
+    /// Render-queue loop reset, locked against main-thread skip/match.
+    func resetLoopIfNeeded(totalHeight: Double, viewportHeight: Double) {
+        stateLock.lock(); defer { stateLock.unlock() }
+        if offset > totalHeight + viewportHeight / 2 {
+            offset = 0
+            voiceTargetOffset = 0
+            voiceMatchedCount = 0
+        }
     }
 
     /// Jump by whole sentences. Line height mirrors the PiP renderer.
     func skipSentences(_ delta: Int) {
+        stateLock.lock(); defer { stateLock.unlock() }
         let lineHeight = fontSize * 1.35
-        let charsPerLine = max(6, Int(660 / (fontSize * 0.95)))
+        let charsPerLine = max(6, Int(620 / (fontSize * 0.95)))
         var starts: [Double] = []
         var y: Double = 0
         for sentence in sentences {
             starts.append(y)
             let lines = max(1, Int(ceil(Double(sentence.count) / Double(charsPerLine))))
-            y += Double(lines) * lineHeight + lineHeight * 0.4
+            // v19: renderer gap between sentences is a FULL line;
+            // the old +0.4 line made skip targets drift further
+            // from the drawn position with every sentence.
+            y += Double(lines + 1) * lineHeight
         }
         guard !starts.isEmpty else { return }
         let current = starts.lastIndex(where: { $0 <= offset + 1 }) ?? 0
@@ -102,8 +171,9 @@ final class PrompterEngine: ObservableObject {
     }
 
     func advance(dt: Double) {
-        guard isPlaying, countdown == 0 else { return }
-        if followMode == .voice {
+        stateLock.lock(); defer { stateLock.unlock() }
+        guard isPlaying, countdown == 0, dt > 0 else { return }
+        if snapFollowMode == .voice {
             // 平滑追目标：差得远追得快，接近时放慢，不抖。
             let diff = voiceTargetOffset - offset
             if diff > 0.5 {
@@ -111,11 +181,11 @@ final class PrompterEngine: ObservableObject {
             } else if Date().timeIntervalSince(lastVoiceMatchAt) > 6 {
                 // 识别卡住/相机抢麦时别冻死：慢速爬行兜底，
                 // 识别恢复后目标会重新接管。
-                offset += speed * 0.5 * dt
+                offset += snapSpeed * 0.5 * dt
                 voiceTargetOffset = max(voiceTargetOffset, offset)
             }
         } else {
-            offset += speed * dt
+            offset += snapSpeed * dt
         }
     }
 
@@ -173,7 +243,7 @@ final class PrompterEngine: ObservableObject {
     /// 每个归一化字对应的滚动 offset（与 PiP 渲染同一套行布局）。
     private func charOffsets() -> [Double] {
         let lineHeight = fontSize * 1.35
-        let charsPerLine = max(6, Int(660 / (fontSize * 0.95)))
+        let charsPerLine = max(6, Int(620 / (fontSize * 0.95)))
         var result: [Double] = []
         var lineIndex = 0
         for sentence in sentences {
@@ -198,11 +268,18 @@ final class PrompterEngine: ObservableObject {
     /// 返回是否推进。只前进、窗口有限，念错/串词不会乱跳。
     @discardableResult
     func matchRecognized(_ recognized: String) -> Bool {
-        let scriptChars = Self.normalizeForMatch(script)
+        stateLock.lock(); defer { stateLock.unlock() }
+        let key = "\(script.hashValue)|\(script.count)|\(fontSize)"
+        if key != matchCacheKey {
+            matchCacheKey = key
+            cachedScriptChars = Self.normalizeForMatch(script)
+            cachedCharOffsets = charOffsets()
+        }
+        let scriptChars = cachedScriptChars
         let heard = Self.normalizeForMatch(recognized)
         guard !scriptChars.isEmpty, heard.count >= 2 else { return false }
         let tail = Array(heard.suffix(14))
-        let offsets = charOffsets()
+        let offsets = cachedCharOffsets
         guard offsets.count == scriptChars.count else { return false }
         // 搜索窗口：已匹配处往前 10 字到往后 80 字
         let lo = max(0, voiceMatchedCount - 10)
