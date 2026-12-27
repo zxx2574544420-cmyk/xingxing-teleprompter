@@ -77,7 +77,10 @@ final class PiPController: NSObject, ObservableObject {
     private var speechGeneration = 0
     private var speechBackoff: TimeInterval = 0.4
     private var speechNextRetry = Date.distantPast
-    private var speechUseOnDevice = false // v25 默认云端，报错才降本地
+    private var speechUseOnDevice = false // v25 默认云端
+    // v27 云端任务正常到时/无语音也会报错，旧版一报错就永久降本地，
+    // 云端只用第一次。连续2次无结果报错才降本地，本地再报错切回云端。
+    private var speechCloudErrorStreak = 0
     private var audioConverter: AVAudioConverter?
     private var converterOutFormat: AVAudioFormat?
     private var suppressModeChange = false
@@ -403,6 +406,7 @@ final class PiPController: NSObject, ObservableObject {
     }
 
     func start() {
+        speechUseOnDevice = false; speechCloudErrorStreak = 0 // 每次悬浮先试云端
         setupIfNeeded()
         speechWanted = engine?.followMode == .voice
         if speechWanted {
@@ -678,10 +682,14 @@ final class PiPController: NSObject, ObservableObject {
         } else {
             audioConverter = nil; converterOutFormat = nil
         }
+        // v27 转换器捕获为局部量：旧版 tap 在音频线程读 self.audioConverter，
+        // 主线程 startMicCapture 同时写，竞态且转换器非线程安全。
+        let tapConverter = audioConverter
+        let tapOutFormat = converterOutFormat
         input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
             guard let self, let request = self.currentRequest() else { return }
-            guard let converter = self.audioConverter,
-                  let outFormat = self.converterOutFormat else {
+            guard let converter = tapConverter,
+                  let outFormat = tapOutFormat else {
                 request.append(buffer); return
             }
             let ratio = 16000 / buffer.format.sampleRate
@@ -820,6 +828,8 @@ final class PiPController: NSObject, ObservableObject {
         if suppressModeChange { suppressModeChange = false; return }
         engine?.followMode = mode
         speechWanted = mode == .voice
+        // v27 匀速滚过一段再切跟读：跟读位置还停在旧处，标记/目标全错位。
+        if speechWanted { engine?.syncVoiceToOffset() }
         if speechWanted {
             SFSpeechRecognizer.requestAuthorization { [weak self] status in
                 DispatchQueue.main.async {
@@ -887,11 +897,14 @@ final class PiPController: NSObject, ObservableObject {
                 guard let self, generation == self.speechGeneration else { return }
                 if let text {
                     self.speechBackoff = 0.4
+                    self.speechCloudErrorStreak = 0
                     if let engine = self.engine {
                         // v25 备选转写逐个试匹配，最优不一定对得上文案。
+                        // v27 备选是同一句话的不同转写，只能用一个：
+                        // 旧版逐个全试、每个都推进，位置被重复推进超前。
                         var advanced = false
-                        for cand in candidates where engine.matchRecognized(cand) {
-                            advanced = true
+                        for cand in candidates {
+                            if engine.matchRecognized(cand) { advanced = true; break }
                         }
                         if advanced {
                             engine.voiceStatus = "跟读中：…\(String(text.suffix(12)))"
@@ -903,7 +916,12 @@ final class PiPController: NSObject, ObservableObject {
                     }
                 }
                 if hadError {
-                    if !wasOnDevice { self.speechUseOnDevice = true }
+                    if !wasOnDevice {
+                        self.speechCloudErrorStreak += 1
+                        if self.speechCloudErrorStreak >= 2 { self.speechUseOnDevice = true }
+                    } else {
+                        self.speechUseOnDevice = false; self.speechCloudErrorStreak = 0
+                    }
                     self.restartSpeechSoon()
                 }
             }

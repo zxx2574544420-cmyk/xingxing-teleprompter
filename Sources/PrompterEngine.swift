@@ -224,6 +224,14 @@ final class PrompterEngine: ObservableObject {
         voiceMatchedCount = offs.lastIndex(where: { $0 <= offset + 1 }).map { $0 + 1 } ?? 0
     }
 
+    /// v27 切回跟读时把跟读位置同步到当前滚动处。
+    func syncVoiceToOffset() {
+        stateLock.lock(); defer { stateLock.unlock() }
+        voiceTargetOffset = offset
+        let offs = charOffsets()
+        voiceMatchedCount = offs.lastIndex(where: { $0 <= offset + 1 }).map { $0 + 1 } ?? 0
+    }
+
     func advance(dt: Double) {
         stateLock.lock(); defer { stateLock.unlock() }
         guard isPlaying, countdown == 0, dt > 0 else { return }
