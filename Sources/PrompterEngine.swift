@@ -115,6 +115,7 @@ final class PrompterEngine: ObservableObject {
     // time is O(n) per call. Cache keyed by script hash+count+font.
     private var matchCacheKey = ""
     private var cachedScriptChars: [Character] = []
+    private var cachedScriptTokens: [String] = []
     private var cachedCharOffsets: [Double] = []
 
     var sentences: [String] {
@@ -162,6 +163,30 @@ final class PrompterEngine: ObservableObject {
     func currentOffset() -> Double {
         stateLock.lock(); defer { stateLock.unlock() }
         return offset
+    }
+
+    /// v25 逐字标记：渲染线程读已念字数（锁保护）。
+    func voiceProgress() -> Int {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return voiceMatchedCount
+    }
+
+    /// v25 contextualStrings：只喂当前位置往后约400字的短语块。
+    /// 旧版喂整句（截60字）——Apple 期望词/短语，整句稀释权重；
+    /// 且念到后面上下文还是开头。6字一块、最多60块。
+    func contextualPhrases() -> [String] {
+        stateLock.lock(); defer { stateLock.unlock() }
+        let chars = Self.normalizeForMatch(script)
+        guard !chars.isEmpty else { return [] }
+        let start = min(max(0, voiceMatchedCount - 6), chars.count)
+        let window = Array(chars[start..<min(chars.count, start + 400)])
+        var out: [String] = []
+        var i = 0
+        while i < window.count && out.count < 60 {
+            out.append(String(window[i..<min(window.count, i + 6)]))
+            i += 6
+        }
+        return out
     }
 
     /// Render-queue loop reset, locked against main-thread skip/match.
@@ -216,14 +241,8 @@ final class PrompterEngine: ObservableObject {
                 // 差两行以上时不拖尾；接近目标仍自然放慢不抖。
                 let step = diff * (1 - exp(-dt * 16))
                 offset += min(diff, max(step, min(diff, 760 * dt)))
-            } else if Date().timeIntervalSince(lastVoiceMatchAt) > 2.0 {
-                // v23 爬行兜底提前、v24 再提前到 2 秒：识别
-                // 断档时下一行不干等，按设定速度 1.5 倍爬向
-                // 下一行，识别一恢复目标立刻接管；正常停顿
-                // 2 秒内不动，不会自己跑远。
-                offset += snapSpeed * 1.5 * dt
-                voiceTargetOffset = max(voiceTargetOffset, offset)
             }
+            // v25 没念别自己动：爬行兜底已去掉，没识别到就不滚动。
         } else {
             offset += snapSpeed * dt
         }
@@ -313,16 +332,22 @@ final class PrompterEngine: ObservableObject {
         if key != matchCacheKey {
             matchCacheKey = key
             cachedScriptChars = Self.normalizeForMatch(script)
+            cachedScriptTokens = cachedScriptChars.map(Self.pinyinToken)
             cachedCharOffsets = charOffsets()
         }
         let scriptChars = cachedScriptChars
-        let heard = Self.normalizeForMatch(recognized)
+        // v25 只取识别尾部30字归一+转拼音，整段转拼音每 partial 太贵。
+        let heard = Self.normalizeForMatch(String(recognized.suffix(30)))
         guard !scriptChars.isEmpty, heard.count >= 2 else { return false }
+        // v25 拼音匹配：同音字（酒/九、馆/管…）拼音相同直接对上，
+        // 不再靠手写同音表（221字覆盖不全是识别度差的主因之一）。
+        let scriptTokens = cachedScriptTokens
+        let heardTokens = heard.map(Self.pinyinToken)
         // v23 尾巴缩短 14→8：旧版要念满十几个字尾巴才对得上，
         // 部分结果刚出来时尾巴里还掺着上一句，推进慢半拍。
         // 8 字尾巴对齐的是刚念完的最新几个字，部分结果
         // 一到就能推进。
-        let tail = Array(heard.suffix(8))
+        let tail = Array(heardTokens.suffix(8))
         let offsets = cachedCharOffsets
         guard offsets.count == scriptChars.count else { return false }
         // v23 窗口放宽：往前 6 字（容识别回退修正）、往后
@@ -339,14 +364,14 @@ final class PrompterEngine: ObservableObject {
             // 片段只比尾巴长 3 字：太长时尾巴在片段里处处
             // 都是子序列，多个结束位置同分、对不齐句末。
             let start = max(lo, end - tail.count - 3)
-            let segment = Array(scriptChars[start..<end])
+            let segment = Array(scriptTokens[start..<end])
             if segment.isEmpty { continue }
             var score = Double(lcsLength(tail, segment)) / Double(tail.count)
             // v23 尾字对齐加分：结束位置正好是刚念完那个字
             // 的候选优先，句末对齐到真正念到的位置，不停在
             // 靠前的同分位置。模拟验证：逐字喂部分结果，
             // 匹配位置与念到位置零滞后、不超前。
-            let tailAligned = end > 0 && scriptChars[end - 1] == tail[tail.count - 1]
+            let tailAligned = end > 0 && scriptTokens[end - 1] == tail[tail.count - 1]
             if tailAligned { score += 0.08 }
             // 同分取最近防重复词误跳；只有尾字对齐的候选
             // 才允许近同分取更靠后的（对齐最新念到的字）。
@@ -369,6 +394,11 @@ final class PrompterEngine: ObservableObject {
             lastVoiceMatchAt = Date()
             let lineHeight = fontSize * 1.35
             let idx = min(max(voiceMatchedCount - 1, 0), offsets.count - 1)
+            // v25 还没念到本行最后3字就不许切行（尾巴句内打转
+            // 旧版直接推下一行，行没念完就跳）。
+            var le0 = idx
+            while le0 + 1 < offsets.count && offsets[le0 + 1] == offsets[idx] { le0 += 1 }
+            if le0 - idx > 2 { return true }
             // v24：确认念完就直接把下一行有字的行推到中心。
             // 句末下一行是句间空行时跳过空行，不让空行
             // 停在中心、下一句还吊在下面等。
@@ -384,10 +414,9 @@ final class PrompterEngine: ObservableObject {
         bestEnd = min(bestEnd, voiceMatchedCount + 60)
         voiceMatchedCount = bestEnd
         lastVoiceMatchAt = Date()
-        // v23 目标按行内进度插值：旧版目标只到匹配字所在行
-        // 行首，一行没念完目标不动、念完才跳一行，看着卡。
-        // 现在念到行内几成，目标就往下一行走几成，字幕
-        // 随念随滚；念到行末目标正好是下一行。
+        // v25 最后3字切行：念到本行最后3个字才把下一行推到
+        // 中心，此前目标钉在本行不插值滚动（旧版进度开方提前
+        // 滚，用户看着行没念完就动、标记对不上）。
         let lineHeight = fontSize * 1.35
         let idx = min(bestEnd - 1, offsets.count - 1)
         var target = offsets[max(0, idx)]
@@ -397,23 +426,13 @@ final class PrompterEngine: ObservableObject {
             var lineEnd = idx
             while lineEnd + 1 < offsets.count && offsets[lineEnd + 1] == offsets[idx] { lineEnd += 1 }
             let lineCount = max(1, lineEnd - lineStart + 1)
-            let progress = Double(idx - lineStart + 1) / Double(lineCount)
-            let remaining = lineEnd - idx
-            // 下一行有字的行的 offset（句末跳过句间空行）。
+            let remaining = lineEnd - idx // 本行还没念的字数（不含当前字）
             let nextOffset = lineEnd + 1 < offsets.count
                 ? offsets[lineEnd + 1] : offsets[idx] + lineHeight
-            if remaining <= 2 || progress >= 0.78 {
-                // v24 行末预读：还剩最后 2 个字（或念到近八成）
-                // 就把下一行整行推向中心，不等识别把行末
-                // 最后一个字确认完——识别本身有延迟，等确认
-                // 再动，下一行永远慢半拍。追赶是平滑的，
-                // 提前推目标不会跳。
+            // remaining<=2 即当前字已进入本行最后3字；短行(<=3字)
+            // 念完才切，避免整行没露面就被推走。
+            if remaining <= 2 && (lineCount > 3 || remaining == 0) {
                 target = nextOffset
-            } else {
-                // v24 预读提前量：进度开方放大，念到一半
-                // 字幕已走六成、念到七成已走八成多，下一行
-                // 提前往中心靠，眼睛不用等。
-                target += pow(progress, 0.65) * (nextOffset - offsets[idx])
             }
         }
         // v23 文末：念到最后几个字，目标直接推过文末，
@@ -425,7 +444,20 @@ final class PrompterEngine: ObservableObject {
         return true
     }
 
-    private func lcsLength(_ a: [Character], _ b: [Character]) -> Int {
+    /// 单字转无声调拼音（非汉字原样小写）。多音字取默认音，
+    /// 仍比逐字硬对宽容得多。
+    static func pinyinToken(_ ch: Character) -> String {
+        let mutable = NSMutableString(string: String(ch))
+        if CFStringTransform(mutable, nil, kCFStringTransformMandarinLatin, false) {
+            CFStringTransform(mutable, nil, kCFStringTransformStripDiacritics, false)
+            let t = (mutable as String).replacingOccurrences(of: " ", with: "")
+                .lowercased()
+            if !t.isEmpty { return t }
+        }
+        return String(ch).lowercased()
+    }
+
+    private func lcsLength<T: Equatable>(_ a: [T], _ b: [T]) -> Int {
         if a.isEmpty || b.isEmpty { return 0 }
         var prev = [Int](repeating: 0, count: b.count + 1)
         var cur = [Int](repeating: 0, count: b.count + 1)

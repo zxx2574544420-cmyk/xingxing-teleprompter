@@ -77,7 +77,9 @@ final class PiPController: NSObject, ObservableObject {
     private var speechGeneration = 0
     private var speechBackoff: TimeInterval = 0.4
     private var speechNextRetry = Date.distantPast
-    private var speechTriedOnDevice = false
+    private var speechUseOnDevice = false // v25 默认云端，报错才降本地
+    private var audioConverter: AVAudioConverter?
+    private var converterOutFormat: AVAudioFormat?
     private var suppressModeChange = false
     private let requestLock = NSLock()
     private func currentRequest() -> SFSpeechAudioBufferRecognitionRequest? {
@@ -126,6 +128,7 @@ final class PiPController: NSObject, ObservableObject {
     // colour space on EVERY frame at 30fps.
     private var cachedLayoutKey = ""
     private var cachedLines: [String] = []
+    private var cachedLineIndices: [[Int]] = [] // v25 每行每字的归一化序号，标点为-1
     private var cachedTotalHeight: Double = 0
     private var cachedAttrsKey = ""
     private var cachedAttrs: [String: [NSAttributedString.Key: Any]] = [:]
@@ -568,6 +571,13 @@ final class PiPController: NSObject, ObservableObject {
             // Deliberately no setPreferredIOBufferDuration: a small
             // buffer fights Camera's and adds wakeups for no benefit.
             try? session.setPreferredSampleRate(48000)
+            // v25 前置麦克风（自拍念稿方向）+ 单声道，识别更准。
+            try? session.setPreferredInputNumberOfChannels(1)
+            if let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),
+               let front = mic.dataSources?.first(where: { $0.orientation == .front }) {
+                try? mic.setPreferredDataSource(front)
+                try? session.setPreferredInput(mic)
+            }
             try session.setActive(true)
         } catch {
             lastError = "音频会话失败：\(error.localizedDescription)"
@@ -658,9 +668,37 @@ final class PiPController: NSObject, ObservableObject {
             lastError = "麦克风输入不可用（权限或设备）"
             return
         }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-            // 保活 + 语音跟读共用这一路麦克风，不另开引擎跟相机抢。
-            self?.currentRequest()?.append(buffer)
+        // v25 转 16kHz 单声道再喂识别：48k 立体声直喂是识别
+        // 变差的常见原因，Speech 模型按 16k 单声道训练。
+        if format.sampleRate != 16000 || format.channelCount != 1 {
+            let out = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                    sampleRate: 16000, channels: 1, interleaved: false)
+            converterOutFormat = out
+            audioConverter = out.flatMap { AVAudioConverter(from: format, to: $0) }
+        } else {
+            audioConverter = nil; converterOutFormat = nil
+        }
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+            guard let self, let request = self.currentRequest() else { return }
+            guard let converter = self.audioConverter,
+                  let outFormat = self.converterOutFormat else {
+                request.append(buffer); return
+            }
+            let ratio = 16000 / buffer.format.sampleRate
+            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
+            guard let out = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity)
+            else { request.append(buffer); return }
+            var fed = false
+            var convError: NSError?
+            converter.convert(to: out, error: &convError) { _, status in
+                if fed { status.pointee = .noDataNow; return nil }
+                fed = true; status.pointee = .haveData; return buffer
+            }
+            if convError == nil && out.frameLength > 0 {
+                request.append(out)
+            } else {
+                request.append(buffer)
+            }
         }
         audioEngine.prepare()
         do {
@@ -827,25 +865,21 @@ final class PiPController: NSObject, ObservableObject {
         if #available(iOS 16.0, *) {
             request.addsPunctuation = false
         }
-        // 能本地识别就本地：不依赖网络、延迟低。本地模型没下载时
-        // 会直接报错，报错后降级云端重试一次，不死循环。
-        if speechRecognizer.supportsOnDeviceRecognition && !speechTriedOnDevice {
-            request.requiresOnDeviceRecognition = true
-        }
+        // v25 云端优先：中文云端模型明显比本地准，旧版强制本地
+        // 是识别度差的主因。云端报错（无网等）才降本地。
+        request.requiresOnDeviceRecognition =
+            speechUseOnDevice && speechRecognizer.supportsOnDeviceRecognition
         if let engine {
-            // v19: cap contextual strings — a 20000-char script is
-            // hundreds of sentences; feeding them all bloats every
-            // recognition task creation. First 100, truncated.
-            request.contextualStrings = engine.sentences.prefix(100).map {
-                String($0.prefix(60))
-            }
+            request.contextualStrings = engine.contextualPhrases()
         }
         setRequest(request)
         recognitionTask = speechRecognizer.recognitionTask(with: request) { [weak self] result, error in
             // v19: this handler runs on an unspecified queue; all
             // speech state (generation/backoff/task) is main-thread
             // owned. Hop first, then touch anything.
-            let text = result?.bestTranscription.formattedString
+            let candidates = result?.transcriptions.prefix(5)
+                .map(\.formattedString) ?? []
+            let text = candidates.first
             let isFinal = result?.isFinal ?? false
             let hadError = error != nil
             let wasOnDevice = request.requiresOnDeviceRecognition
@@ -853,8 +887,15 @@ final class PiPController: NSObject, ObservableObject {
                 guard let self, generation == self.speechGeneration else { return }
                 if let text {
                     self.speechBackoff = 0.4
-                    if let engine = self.engine, engine.matchRecognized(text) {
-                        engine.voiceStatus = "跟读中：…\(String(text.suffix(12)))"
+                    if let engine = self.engine {
+                        // v25 备选转写逐个试匹配，最优不一定对得上文案。
+                        var advanced = false
+                        for cand in candidates where engine.matchRecognized(cand) {
+                            advanced = true
+                        }
+                        if advanced {
+                            engine.voiceStatus = "跟读中：…\(String(text.suffix(12)))"
+                        }
                     }
                     if isFinal {
                         self.restartSpeechSoon()
@@ -862,12 +903,12 @@ final class PiPController: NSObject, ObservableObject {
                     }
                 }
                 if hadError {
-                    if wasOnDevice { self.speechTriedOnDevice = true }
+                    if !wasOnDevice { self.speechUseOnDevice = true }
                     self.restartSpeechSoon()
                 }
             }
         }
-        engine?.voiceStatus = "语音跟读中，照着念"
+        engine?.voiceStatus = request.requiresOnDeviceRecognition ? "语音跟读中（本地），照着念" : "语音跟读中（云端），照着念"
     }
 
     private func restartSpeechSoon() {
@@ -1214,6 +1255,9 @@ final class PiPController: NSObject, ObservableObject {
             cachedLayoutKey = layoutKey
             let charsPerLine = max(6, Int(Double(width - 100) / (fontSize * 0.95)))
             var built: [String] = []
+            var builtIndices: [[Int]] = []
+            var normIndex = 0
+            let punct = "，。！？!?；;：:、…—·「」『』（）()《》〈〉“”‘’.,\u{22}\u{27}"
             let separators = CharacterSet(charactersIn: "。！？!?；;\n")
             let sentences = snap.script.components(separatedBy: separators)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -1221,12 +1265,20 @@ final class PiPController: NSObject, ObservableObject {
             for sentence in sentences {
                 var rest = sentence
                 while !rest.isEmpty {
-                    built.append(String(rest.prefix(charsPerLine)))
+                    let chunk = String(rest.prefix(charsPerLine))
+                    built.append(chunk)
+                    builtIndices.append(chunk.map { ch in
+                        if ch.isWhitespace || punct.contains(ch) { return -1 }
+                        defer { normIndex += 1 }
+                        return normIndex
+                    })
                     rest = String(rest.dropFirst(charsPerLine))
                 }
                 built.append("") // gap between sentences
+                builtIndices.append([])
             }
             cachedLines = built.isEmpty ? ["点编辑文案", "粘贴你的文案"] : built
+            cachedLineIndices = built.isEmpty ? [[], []] : builtIndices
             cachedTotalHeight = Double(cachedLines.count) * Double(lineHeight)
         }
         let lines = cachedLines
@@ -1259,9 +1311,13 @@ final class PiPController: NSObject, ObservableObject {
                     .shadow: shadow]
                 return attrs
             }
+            var currentChar = makeAttrs(.white)
+            currentChar[.backgroundColor] = UIColor.systemOrange
             cachedAttrs = ["current": makeAttrs(.systemOrange),
                            "dim": makeAttrs(dim),
-                           "main": makeAttrs(main)]
+                           "main": makeAttrs(main),
+                           "read": makeAttrs(.systemOrange),
+                           "currentChar": currentChar]
         }
         let centerY = CGFloat(height) / 2
         // v19: only iterate the visible window — enumerating every
@@ -1271,15 +1327,38 @@ final class PiPController: NSObject, ObservableObject {
         let lastVisible = min(lines.count,
                               Int((offset + Double(height)) / Double(lineHeight)) + 2)
         guard firstVisible < lastVisible else { return }
+        // v25 逐字标记：念过的字橙色、当前字橙底白字、没念的
+        // 原色。不再整行变色。匀速模式保持整行标记。
+        let matched = snap.followMode == .voice ? engine.voiceProgress() : -1
         for index in firstVisible..<lastVisible where !lines[index].isEmpty {
             let line = lines[index]
             let y = centerY + CGFloat(index) * lineHeight - CGFloat(offset) - lineHeight / 2
             guard y > -lineHeight, y < CGFloat(height) + lineHeight else { continue }
             let isCurrent = abs(y + lineHeight / 2 - centerY) < lineHeight / 2
-            guard let attrs = cachedAttrs[isCurrent ? "current" : (y < centerY ? "dim" : "main")]
-            else { continue }
-            (line as NSString).draw(in: CGRect(x: 24, y: y, width: CGFloat(width) - 48, height: lineHeight),
-                                    withAttributes: attrs)
+            let baseKey = matched >= 0 ? (y < centerY ? "dim" : "main")
+                : (isCurrent ? "current" : (y < centerY ? "dim" : "main"))
+            guard let baseAttrs = cachedAttrs[baseKey] else { continue }
+            let rect = CGRect(x: 24, y: y, width: CGFloat(width) - 48, height: lineHeight)
+            if matched < 0 || index >= cachedLineIndices.count {
+                (line as NSString).draw(in: rect, withAttributes: baseAttrs)
+                continue
+            }
+            let attributed = NSMutableAttributedString(string: line, attributes: baseAttrs)
+            let indices = cachedLineIndices[index]
+            var utf16Pos = 0
+            for (pos, ch) in line.enumerated() {
+                let len = String(ch).utf16.count
+                if pos < indices.count {
+                    let norm = indices[pos]
+                    if norm >= 0 && norm < matched, let a = cachedAttrs["read"] {
+                        attributed.setAttributes(a, range: NSRange(location: utf16Pos, length: len))
+                    } else if norm == matched, let a = cachedAttrs["currentChar"] {
+                        attributed.setAttributes(a, range: NSRange(location: utf16Pos, length: len))
+                    }
+                }
+                utf16Pos += len
+            }
+            attributed.draw(in: rect)
         }
 
     }
