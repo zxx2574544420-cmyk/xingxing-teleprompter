@@ -53,7 +53,8 @@ final class PiPController: NSObject, ObservableObject {
         // only touches plain layer properties; all timing / PiP setup is
         // deferred to setupIfNeeded() on the first start() tap.
         displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = UIColor(red: 0, green: 0.1, blue: 0.35, alpha: 1).cgColor
+        displayLayer.backgroundColor = UIColor.clear.cgColor
+        displayLayer.isOpaque = false
         // Non-zero default size so PiP knows the aspect ratio even before
         // the preview host lays out (a 0x0 layer renders black).
         displayLayer.frame = CGRect(x: 0, y: 0, width: 360, height: 240)
@@ -382,22 +383,22 @@ final class PiPController: NSObject, ObservableObject {
 
     private func drawScript(engine: PrompterEngine, in context: CGContext) {
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
-        let bg: UIColor
         let main: UIColor
         let dim: UIColor
+        // 32BGRA premultipliedFirst carries alpha: clearing instead of
+        // filling gives a truly transparent frame. If the PiP window
+        // composites over black, white/orange text stays readable.
+        context.clear(rect)
         switch engine.background {
-        // Deep blue self-check bg: a black frame now proves pixels never arrived.
-        case .black: bg = UIColor(red: 0, green: 0.08, blue: 0.32, alpha: 1); main = .white; dim = UIColor(white: 0.55, alpha: 1)
-        case .gray: bg = UIColor(white: 0.25, alpha: 1); main = .white; dim = UIColor(white: 0.7, alpha: 1)
-        case .white: bg = .white; main = .black; dim = UIColor(white: 0.45, alpha: 1)
+        case .transparent:
+            main = .white; dim = UIColor(white: 0.75, alpha: 1)
+        case .black:
+            UIColor.black.setFill(); context.fill(rect)
+            main = .white; dim = UIColor(white: 0.55, alpha: 1)
+        case .white:
+            UIColor.white.setFill(); context.fill(rect)
+            main = .black; dim = UIColor(white: 0.45, alpha: 1)
         }
-        bg.setFill()
-        context.fill(rect)
-        // Bright border: if frames reach the window at all, this is
-        // visible even if text drawing ever breaks.
-        UIColor.systemOrange.setStroke()
-        context.setLineWidth(6)
-        context.stroke(rect.insetBy(dx: 3, dy: 3))
 
         if engine.countdown > 0 {
             let text = "\(engine.countdown)" as NSString
@@ -439,22 +440,21 @@ final class PiPController: NSObject, ObservableObject {
             let y = centerY + CGFloat(index) * lineHeight - CGFloat(engine.offset) - lineHeight / 2
             guard y > -lineHeight, y < CGFloat(height) + lineHeight else { continue }
             let isCurrent = abs(y + lineHeight / 2 - centerY) < lineHeight / 2
+            let shadow = NSShadow()
+            shadow.shadowColor = engine.background == .white
+                ? UIColor(white: 0, alpha: 0.25) : UIColor(white: 0, alpha: 0.85)
+            shadow.shadowOffset = CGSize(width: 0, height: 2)
+            shadow.shadowBlurRadius = 4
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.boldSystemFont(ofSize: fontSize),
                 .foregroundColor: isCurrent ? UIColor.systemOrange : (y < centerY ? dim : main),
-                .paragraphStyle: paragraph
+                .paragraphStyle: paragraph,
+                .shadow: shadow
             ]
             (line as NSString).draw(in: CGRect(x: 24, y: y, width: CGFloat(width) - 48, height: lineHeight),
                                     withAttributes: attrs)
         }
 
-        // Debug strip: frame counter baked into the frame itself.
-        let debug = "f\(framesEnqueued)" as NSString
-        let debugAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.monospacedSystemFont(ofSize: 52, weight: .bold),
-            .foregroundColor: UIColor.systemGreen
-        ]
-        debug.draw(at: CGPoint(x: 16, y: 12), withAttributes: debugAttrs)
     }
 }
 

@@ -2,8 +2,8 @@ import Foundation
 import Combine
 
 enum PrompterBackground: String, CaseIterable, Identifiable {
+    case transparent = "透明底"
     case black = "黑底"
-    case gray = "灰底"
     case white = "白底"
     var id: String { rawValue }
 }
@@ -12,7 +12,7 @@ final class PrompterEngine: ObservableObject {
     @Published var script: String = "永修跨年还没定去哪？铜锣湾西西里，炭火烧烤、精酿调酒，朋友小聚倒计时。位置不多，私信留座。"
     @Published var fontSize: Double = 44
     @Published var speed: Double = 42          // points per second in PiP space
-    @Published var background: PrompterBackground = .black
+    @Published var background: PrompterBackground = .transparent
     @Published var isPlaying: Bool = false
     @Published var countdown: Int = 0
     @Published var pipActive: Bool = false

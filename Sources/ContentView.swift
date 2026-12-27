@@ -143,7 +143,6 @@ struct ContentView: View {
             HStack {
                 Text("小窗预览")
                 Spacer()
-                Text(engine.debugInfo)
             }
             .font(.caption2)
             .foregroundColor(.secondary)
