@@ -210,14 +210,18 @@ final class PrompterEngine: ObservableObject {
             // 距离大时另有高速下限，不拖尾。
             let diff = voiceTargetOffset - offset
             if diff > 0.5 {
-                let step = diff * (1 - exp(-dt * 10))
-                offset += min(diff, max(step, min(diff, 420 * dt)))
-            } else if Date().timeIntervalSince(lastVoiceMatchAt) > 2.5 {
-                // v23 爬行兜底提前：旧版等 6 秒才爬、还只爬
-                // 半速，念完卡住不动就是它。改 2.5 秒无匹配
-                // 就按设定速度爬，识别一恢复目标立刻接管；
-                // 停顿念稿时 2.5 秒内不动，不会自己跑远。
-                offset += snapSpeed * dt
+                // v24 追赶再加速：一行念完下一行要立刻到中心。
+                // 指数系数 10→16（一行距离约 0.09 秒吃掉 76%、
+                // 0.15 秒基本到位），高速下限 420→760pt/s，
+                // 差两行以上时不拖尾；接近目标仍自然放慢不抖。
+                let step = diff * (1 - exp(-dt * 16))
+                offset += min(diff, max(step, min(diff, 760 * dt)))
+            } else if Date().timeIntervalSince(lastVoiceMatchAt) > 2.0 {
+                // v23 爬行兜底提前、v24 再提前到 2 秒：识别
+                // 断档时下一行不干等，按设定速度 1.5 倍爬向
+                // 下一行，识别一恢复目标立刻接管；正常停顿
+                // 2 秒内不动，不会自己跑远。
+                offset += snapSpeed * 1.5 * dt
                 voiceTargetOffset = max(voiceTargetOffset, offset)
             }
         } else {
@@ -365,7 +369,14 @@ final class PrompterEngine: ObservableObject {
             lastVoiceMatchAt = Date()
             let lineHeight = fontSize * 1.35
             let idx = min(max(voiceMatchedCount - 1, 0), offsets.count - 1)
-            voiceTargetOffset = max(voiceTargetOffset, offsets[idx] + lineHeight)
+            // v24：确认念完就直接把下一行有字的行推到中心。
+            // 句末下一行是句间空行时跳过空行，不让空行
+            // 停在中心、下一句还吊在下面等。
+            var lineEnd = idx
+            while lineEnd + 1 < offsets.count && offsets[lineEnd + 1] == offsets[idx] { lineEnd += 1 }
+            let nextOffset = lineEnd + 1 < offsets.count
+                ? offsets[lineEnd + 1] : offsets[idx] + lineHeight
+            voiceTargetOffset = max(voiceTargetOffset, nextOffset)
             return true
         }
         // 单次最多推进 60 字：串词/背景人声不许一跳半篇，
@@ -387,7 +398,23 @@ final class PrompterEngine: ObservableObject {
             while lineEnd + 1 < offsets.count && offsets[lineEnd + 1] == offsets[idx] { lineEnd += 1 }
             let lineCount = max(1, lineEnd - lineStart + 1)
             let progress = Double(idx - lineStart + 1) / Double(lineCount)
-            target += progress * lineHeight
+            let remaining = lineEnd - idx
+            // 下一行有字的行的 offset（句末跳过句间空行）。
+            let nextOffset = lineEnd + 1 < offsets.count
+                ? offsets[lineEnd + 1] : offsets[idx] + lineHeight
+            if remaining <= 2 || progress >= 0.78 {
+                // v24 行末预读：还剩最后 2 个字（或念到近八成）
+                // 就把下一行整行推向中心，不等识别把行末
+                // 最后一个字确认完——识别本身有延迟，等确认
+                // 再动，下一行永远慢半拍。追赶是平滑的，
+                // 提前推目标不会跳。
+                target = nextOffset
+            } else {
+                // v24 预读提前量：进度开方放大，念到一半
+                // 字幕已走六成、念到七成已走八成多，下一行
+                // 提前往中心靠，眼睛不用等。
+                target += pow(progress, 0.65) * (nextOffset - offsets[idx])
+            }
         }
         // v23 文末：念到最后几个字，目标直接推过文末，
         // 不停在最后一行等爬行/循环重置。
