@@ -51,11 +51,15 @@ struct PiPLayerHost: UIViewRepresentable {
         let view = PiPHostView()
         view.backgroundColor = .black
         view.displayLayer = controller.displayLayer
+        controller.sourceView = view
         return view
     }
     func updateUIView(_ uiView: PiPHostView, context: Context) {
         if uiView.displayLayer !== controller.displayLayer {
             uiView.displayLayer = controller.displayLayer
+        }
+        if controller.sourceView !== uiView {
+            controller.sourceView = uiView
         }
         uiView.setNeedsLayout()
     }

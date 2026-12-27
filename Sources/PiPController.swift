@@ -17,8 +17,31 @@ import UIKit
 /// - PTS is a simple frame counter (frameIndex / 30) against a timebase
 ///   that starts at zero with rate 1, so timing can never drift into the
 ///   future.
+/// View backed directly by an AVSampleBufferDisplayLayer, as Apple's
+/// video-call PiP sample requires for the content view controller.
+final class SampleBufferView: UIView {
+    override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+    var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer {
+        layer as! AVSampleBufferDisplayLayer
+    }
+}
+
 final class PiPController: NSObject, ObservableObject {
+    /// Inline preview layer (hosted by PiPLayerHost in the app UI).
     let displayLayer = AVSampleBufferDisplayLayer()
+    /// Call-style PiP content: frames are ALSO enqueued into this view's
+    /// layer, which lives inside AVPictureInPictureVideoCallViewController.
+    /// The old ContentSource(sampleBufferDisplayLayer:playbackDelegate:)
+    /// is PLAYBACK-style PiP: iOS pauses/hides it when the Camera app
+    /// opens, exactly like a web video PiP (v6 bug: window fine on the
+    /// home screen, gone over Camera). The video-call content source
+    /// (activeVideoCallSourceView + VideoCallViewController) is the
+    /// FaceTime-style window that stays over Camera/Douyin.
+    let callView = SampleBufferView()
+    private var callLayer: AVSampleBufferDisplayLayer { callView.sampleBufferDisplayLayer }
+    private var callViewController: AVPictureInPictureVideoCallViewController?
+    /// Inline source view (preview host); set by PiPLayerHost.
+    weak var sourceView: UIView?
     private var pipController: AVPictureInPictureController?
     private var renderSynchronizer: AVSampleBufferRenderSynchronizer?
     /// Below iOS 18 only. Kept here so no code ever reads or writes
@@ -58,6 +81,10 @@ final class PiPController: NSObject, ObservableObject {
         // Non-zero default size so PiP knows the aspect ratio even before
         // the preview host lays out (a 0x0 layer renders black).
         displayLayer.frame = CGRect(x: 0, y: 0, width: 360, height: 240)
+        callLayer.videoGravity = .resizeAspect
+        callLayer.backgroundColor = UIColor.clear.cgColor
+        callView.frame = CGRect(x: 0, y: 0, width: 720, height: 480)
+        observeAudioInterruptions()
     }
 
     private var didSetup = false
@@ -77,6 +104,7 @@ final class PiPController: NSObject, ObservableObject {
         if #available(iOS 18.0, *) {
             let synchronizer = AVSampleBufferRenderSynchronizer()
             synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
+            synchronizer.addRenderer(callLayer.sampleBufferRenderer)
             synchronizer.setRate(0, time: .zero)
             renderSynchronizer = synchronizer
         } else {
@@ -89,6 +117,7 @@ final class PiPController: NSObject, ObservableObject {
                 CMTimebaseSetRate(timebase, rate: 0)
                 legacyTimebase = timebase
                 displayLayer.controlTimebase = timebase
+                callLayer.controlTimebase = timebase
             }
         }
 
@@ -98,11 +127,26 @@ final class PiPController: NSObject, ObservableObject {
 
         if pipController == nil,
            AVPictureInPictureController.isPictureInPictureSupported() {
-            let source = AVPictureInPictureController.ContentSource(
-                sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
+            let callVC = AVPictureInPictureVideoCallViewController()
+            callVC.preferredContentSize = CGSize(width: width, height: height)
+            callView.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            callView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            callVC.view.addSubview(callView)
+            callViewController = callVC
+            let source: AVPictureInPictureController.ContentSource
+            if let sourceView {
+                source = AVPictureInPictureController.ContentSource(
+                    activeVideoCallSourceView: sourceView,
+                    contentViewController: callVC)
+            } else {
+                // No inline host yet (simulator self-test): playback-style
+                // fallback so PiP can still be created.
+                source = AVPictureInPictureController.ContentSource(
+                    sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
+            }
             let controller = AVPictureInPictureController(contentSource: source)
             controller.delegate = self
-            controller.requiresLinearPlayback = false
+            controller.requiresLinearPlayback = true
             controller.canStartPictureInPictureAutomaticallyFromInline = true
             pipController = controller
         }
@@ -122,11 +166,11 @@ final class PiPController: NSObject, ObservableObject {
 
     private func requestFramesWhenReady() {
         if #available(iOS 18.0, *) {
-            displayLayer.sampleBufferRenderer.requestMediaDataWhenReady(on: renderQueue) { [weak self] in
+            callLayer.sampleBufferRenderer.requestMediaDataWhenReady(on: renderQueue) { [weak self] in
                 self?.pumpFrames()
             }
         } else {
-            displayLayer.requestMediaDataWhenReady(on: renderQueue) { [weak self] in
+            callLayer.requestMediaDataWhenReady(on: renderQueue) { [weak self] in
                 self?.pumpFrames()
             }
         }
@@ -134,36 +178,39 @@ final class PiPController: NSObject, ObservableObject {
 
     private var readyForMoreMediaData: Bool {
         if #available(iOS 18.0, *) {
-            return displayLayer.sampleBufferRenderer.isReadyForMoreMediaData
+            return callLayer.sampleBufferRenderer.isReadyForMoreMediaData
         }
-        return displayLayer.isReadyForMoreMediaData
+        return callLayer.isReadyForMoreMediaData
     }
 
     private func flushRemovingImage() {
         if #available(iOS 18.0, *) {
             displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true,
                                                     completionHandler: nil)
+            callLayer.sampleBufferRenderer.flush(removingDisplayedImage: true,
+                                                 completionHandler: nil)
         } else {
             displayLayer.flushAndRemoveImage()
+            callLayer.flushAndRemoveImage()
         }
     }
 
     private var renderingFailed: Bool {
         if #available(iOS 18.0, *) {
-            return displayLayer.sampleBufferRenderer.status == .failed
+            return callLayer.sampleBufferRenderer.status == .failed
         }
-        return displayLayer.status == .failed
+        return callLayer.status == .failed
     }
 
     private var renderingStatusText: String {
         let status: AVQueuedSampleBufferRenderingStatus
         let error: Error?
         if #available(iOS 18.0, *) {
-            status = displayLayer.sampleBufferRenderer.status
-            error = displayLayer.sampleBufferRenderer.error
+            status = callLayer.sampleBufferRenderer.status
+            error = callLayer.sampleBufferRenderer.error
         } else {
-            status = displayLayer.status
-            error = displayLayer.error
+            status = callLayer.status
+            error = callLayer.error
         }
         switch status {
         case .unknown: return "unknown"
@@ -176,8 +223,10 @@ final class PiPController: NSObject, ObservableObject {
     private func enqueueFrame(_ sample: CMSampleBuffer) {
         if #available(iOS 18.0, *) {
             displayLayer.sampleBufferRenderer.enqueue(sample)
+            callLayer.sampleBufferRenderer.enqueue(sample)
         } else {
             displayLayer.enqueue(sample)
+            callLayer.enqueue(sample)
         }
     }
 
@@ -207,8 +256,30 @@ final class PiPController: NSObject, ObservableObject {
     // MARK: - Keep-alive audio (silent, playback only, never records)
 
     private func activateAudioSession() {
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
+        // Call-style PiP needs a call-style audio session:
+        // .playAndRecord + .videoChat (with voip background mode in
+        // Info.plist). The old .playback/.moviePlayback marks the app
+        // as media playback, and iOS hides that PiP over Camera.
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .videoChat,
+                                 options: [.defaultToSpeaker, .allowBluetooth])
+        try? session.setActive(true)
+    }
+
+    /// Camera/Douyin taking the mic interrupts our session; when the
+    /// interruption ends, reactivate and restart the silent keep-alive
+    /// so background rendering (and the PiP window) survives.
+    private func observeAudioInterruptions() {
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] note in
+            guard let self,
+                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .ended
+            else { return }
+            self.activateAudioSession()
+            self.startSilentAudio()
+        }
     }
 
     private func startSilentAudio() {
@@ -227,7 +298,10 @@ final class PiPController: NSObject, ObservableObject {
         silentPlayer = try? AVAudioPlayer(data: data)
         silentPlayer?.numberOfLoops = -1
         silentPlayer?.volume = 0.01
-        silentPlayer?.play()
+        silentPlayer?.prepareToPlay()
+        if silentPlayer?.play() != true {
+            engine?.status = "保活音频没启动，小窗可能被系统收掉"
+        }
     }
 
     // MARK: - Pixel buffer pool (IOSurface-backed)

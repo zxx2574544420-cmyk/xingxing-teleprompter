@@ -20,6 +20,7 @@ targets:
           - UIInterfaceOrientationPortrait
         UIBackgroundModes:
           - audio
+          - voip
         NSMicrophoneUsageDescription: 提词器不需要录音，此权限仅在后续语音跟读时使用。
     settings:
       base:
