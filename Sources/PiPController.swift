@@ -255,8 +255,14 @@ final class PiPController: NSObject, ObservableObject {
         view.isOpaque = false
         view.layer.backgroundColor = UIColor.clear.cgColor
         view.layer.isOpaque = false
-        for sub in view.subviews where sub !== callView {
-            clearSystemBackdrop(in: sub)
+        // v22: direct plain-UIView subviews only. Deep recursion
+        // also cleared backgrounds inside system-added controls,
+        // which can blank PiP chrome the system put there.
+        for sub in view.subviews where sub !== callView && type(of: sub) == UIView.self {
+            sub.backgroundColor = .clear
+            sub.isOpaque = false
+            sub.layer.backgroundColor = UIColor.clear.cgColor
+            sub.layer.isOpaque = false
         }
     }
 
@@ -1050,11 +1056,16 @@ final class PiPController: NSObject, ObservableObject {
     /// Returns false if any step failed (counted as a dropped frame).
     private func renderAndEnqueueFrame() -> Bool {
         guard let engine else { return false }
+        // v22: snapshot pool + dims atomically. Reading them in
+        // separate lock sections let a size switch land in between:
+        // pool buffers at the old size, width/height at the new —
+        // CGContext then writes past the buffer (crash/corruption).
         dimsLock.lock(); let pool0 = pixelBufferPool; dimsLock.unlock()
         if pool0 == nil { makePixelBufferPool() }
-        dimsLock.lock(); let pool = pixelBufferPool; dimsLock.unlock()
+        dimsLock.lock()
+        let pool = pixelBufferPool; let width = _width; let height = _height
+        dimsLock.unlock()
         guard let pool else { return false }
-        let width = self.width, height = self.height
 
         var pixelBuffer: CVPixelBuffer?
         // Cap in-flight buffers: frames retained by two renderer
@@ -1064,7 +1075,9 @@ final class PiPController: NSObject, ObservableObject {
         let aux: [String: Any] = [kCVPixelBufferPoolAllocationThresholdKey as String: 10]
         let poolStatus = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
             kCFAllocatorDefault, pool, aux as CFDictionary, &pixelBuffer)
-        guard poolStatus == kCVReturnSuccess, let buffer = pixelBuffer else {
+        guard poolStatus == kCVReturnSuccess, let buffer = pixelBuffer,
+              CVPixelBufferGetWidth(buffer) == width,
+              CVPixelBufferGetHeight(buffer) == height else {
             poolFailures += 1
             return false
         }
@@ -1084,20 +1097,30 @@ final class PiPController: NSObject, ObservableObject {
         context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: 1, y: -1)
         UIGraphicsPushContext(context)
-        drawScript(engine: engine, in: context)
+        drawScript(engine: engine, in: context, width: width, height: height)
         UIGraphicsPopContext()
         context.flush()
         // Unlock BEFORE enqueue so the display layer / compositor can
         // read the surface immediately.
         CVPixelBufferUnlockBaseAddress(buffer, [])
 
+        // v22: a cached format from before a size switch describes
+        // the old dimensions; pairing it with a new-size buffer
+        // fails the renderer. Validate dims, and only cache a
+        // freshly made format if the size is still current.
         dimsLock.lock(); var format = formatDescription; dimsLock.unlock()
+        if let f = format {
+            let d = CMVideoFormatDescriptionGetDimensions(f)
+            if Int(d.width) != width || Int(d.height) != height { format = nil }
+        }
         if format == nil {
             var made: CMVideoFormatDescription?
             CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
                                                          imageBuffer: buffer,
                                                          formatDescriptionOut: &made)
-            dimsLock.lock(); formatDescription = made; dimsLock.unlock()
+            dimsLock.lock()
+            if _width == width && _height == height { formatDescription = made }
+            dimsLock.unlock()
             format = made
         }
         guard let format else { return false }
@@ -1126,11 +1149,13 @@ final class PiPController: NSObject, ObservableObject {
         return true
     }
 
-    private func drawScript(engine: PrompterEngine, in context: CGContext) {
+    private func drawScript(engine: PrompterEngine, in context: CGContext,
+                            width: Int, height: Int) {
         // v19: read UI-owned fields via the lock-protected snapshot;
         // direct reads raced main-thread writes (String COW race).
+        // v22: width/height come from the caller so layout always
+        // matches the actual buffer, even mid size-switch.
         let snap = engine.renderSnapshot()
-        let width = self.width, height = self.height
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
         let main: UIColor
         let dim: UIColor
