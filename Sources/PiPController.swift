@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import Combine
 import UIKit
 
 /// Call-style Picture in Picture: renders the scrolling script into an
@@ -16,7 +17,7 @@ import UIKit
 /// - PTS is a simple frame counter (frameIndex / 30) against a timebase
 ///   that starts at zero with rate 1, so timing can never drift into the
 ///   future.
-final class PiPController: NSObject {
+final class PiPController: NSObject, ObservableObject {
     let displayLayer = AVSampleBufferDisplayLayer()
     private var pipController: AVPictureInPictureController?
     private var renderSynchronizer: AVSampleBufferRenderSynchronizer?
@@ -41,42 +42,62 @@ final class PiPController: NSObject {
 
     override init() {
         super.init()
+        // Launch must never depend on PiP setup succeeding. v4 created
+        // the render synchronizer AND set a controlTimebase on the layer
+        // right here in init; Apple forbids that combination (once the
+        // renderer joins a synchronizer, the synchronizer owns timing),
+        // and the app crashed on launch before showing any UI. Init now
+        // only touches plain layer properties; all timing / PiP setup is
+        // deferred to setupIfNeeded() on the first start() tap.
         displayLayer.videoGravity = .resizeAspect
         displayLayer.backgroundColor = UIColor(red: 0, green: 0.1, blue: 0.35, alpha: 1).cgColor
         // Non-zero default size so PiP knows the aspect ratio even before
         // the preview host lays out (a 0x0 layer renders black).
         displayLayer.frame = CGRect(x: 0, y: 0, width: 360, height: 240)
+    }
+
+    private var didSetup = false
+
+    /// One-time, deferred setup. Exactly ONE timing owner:
+    /// - iOS 18+: sampleBufferRenderer joins a render synchronizer and
+    ///   the layer's controlTimebase is left nil.
+    /// - below iOS 18: layer controlTimebase, no synchronizer.
+    /// Mixing both is what crashed v4 at launch.
+    private func setupIfNeeded() {
+        guard !didSetup else { return }
+        didSetup = true
+
         if #available(iOS 18.0, *) {
-            // sampleBufferRenderer has its own timing: without a render
-            // synchronizer its timebase is unrelated to the layer's
-            // controlTimebase, so frames stamped from 0 can sit far from
-            // "now" and never display. Drive it with a synchronizer
-            // started at zero, matching the frame-counter PTS.
             let synchronizer = AVSampleBufferRenderSynchronizer()
             synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
-            synchronizer.setRate(1, time: .zero)
+            synchronizer.setRate(0, time: .zero)
             renderSynchronizer = synchronizer
+            displayLayer.controlTimebase = nil
+        } else {
+            var timebase: CMTimebase?
+            CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
+                                            sourceClock: CMClockGetHostTimeClock(),
+                                            timebaseOut: &timebase)
+            if let timebase {
+                CMTimebaseSetTime(timebase, time: .zero)
+                CMTimebaseSetRate(timebase, rate: 0)
+                displayLayer.controlTimebase = timebase
+            }
         }
 
-        var timebase: CMTimebase?
-        CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault,
-                                        sourceClock: CMClockGetHostTimeClock(),
-                                        timebaseOut: &timebase)
-        if let timebase {
-            CMTimebaseSetTime(timebase, time: .zero)
-            CMTimebaseSetRate(timebase, rate: 1)
-            displayLayer.controlTimebase = timebase
+        if pixelBufferPool == nil {
+            makePixelBufferPool()
         }
 
-        makePixelBufferPool()
-
-        if AVPictureInPictureController.isPictureInPictureSupported() {
+        if pipController == nil,
+           AVPictureInPictureController.isPictureInPictureSupported() {
             let source = AVPictureInPictureController.ContentSource(
                 sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
-            pipController = AVPictureInPictureController(contentSource: source)
-            pipController?.delegate = self
-            pipController?.requiresLinearPlayback = false
-            pipController?.canStartPictureInPictureAutomaticallyFromInline = true
+            let controller = AVPictureInPictureController(contentSource: source)
+            controller.delegate = self
+            controller.requiresLinearPlayback = false
+            controller.canStartPictureInPictureAutomaticallyFromInline = true
+            pipController = controller
         }
     }
 
@@ -153,6 +174,7 @@ final class PiPController: NSObject {
     }
 
     func start() {
+        setupIfNeeded()
         activateAudioSession()
         startSilentAudio()
         startRendering()
@@ -189,10 +211,10 @@ final class PiPController: NSObject {
         let byteCount = sampleRate * 2
         func appendLE32(_ v: UInt32) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 4)) }
         func appendLE16(_ v: UInt16) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 2)) }
-        data.append("RIFF".data(using: .ascii)!); appendLE32(UInt32(36 + byteCount))
-        data.append("WAVEfmt ".data(using: .ascii)!); appendLE32(16); appendLE16(1); appendLE16(1)
+        data.append(Data("RIFF".utf8)); appendLE32(UInt32(36 + byteCount))
+        data.append(Data("WAVEfmt ".utf8)); appendLE32(16); appendLE16(1); appendLE16(1)
         appendLE32(UInt32(sampleRate)); appendLE32(UInt32(sampleRate * 2)); appendLE16(2); appendLE16(16)
-        data.append("data".data(using: .ascii)!); appendLE32(UInt32(byteCount))
+        data.append(Data("data".utf8)); appendLE32(UInt32(byteCount))
         data.append(Data(count: byteCount))
         silentPlayer = try? AVAudioPlayer(data: data)
         silentPlayer?.numberOfLoops = -1
@@ -229,12 +251,12 @@ final class PiPController: NSObject {
             self.rendering = true
             self.frameIndex = 0
             self.lastTick = Date()
-            if let timebase = self.displayLayer.controlTimebase {
-                CMTimebaseSetTime(timebase, time: .zero)
-                CMTimebaseSetRate(timebase, rate: 1)
-            }
+            // Reset whichever single timing owner setupIfNeeded chose.
             if #available(iOS 18.0, *) {
                 self.renderSynchronizer?.setRate(1, time: .zero)
+            } else if let timebase = self.displayLayer.controlTimebase {
+                CMTimebaseSetTime(timebase, time: .zero)
+                CMTimebaseSetRate(timebase, rate: 1)
             }
             self.flushRemovingImage()
             self.requestFramesWhenReady()
@@ -339,17 +361,10 @@ final class PiPController: NSObject {
             sampleTiming: &timing,
             sampleBufferOut: &sample)
         guard sampleStatus == noErr, let sample else { return false }
-        // Belt and braces on timing: display this frame immediately,
-        // regardless of any timebase mismatch (layer vs renderer).
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
-           CFArrayGetCount(attachments) > 0 {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0),
-                                     to: CFMutableDictionary.self)
-            CFDictionarySetValue(dict,
-                                 Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                                 Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-        }
-
+        // No DisplayImmediately attachment: Apple says not to combine it
+        // with a synchronizer/controlTimebase. Frame-counter PTS against
+        // the single timing owner (reset to zero in startRendering)
+        // schedules each frame.
         if renderingFailed {
             flushRemovingImage()
         }

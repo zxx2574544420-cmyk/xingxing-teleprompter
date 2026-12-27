@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import QuartzCore
 import UIKit
 
 /// Hosts the sample-buffer layer in the hierarchy so iOS can promote
@@ -15,20 +16,32 @@ import UIKit
 final class PiPHostView: UIView {
     var displayLayer: AVSampleBufferDisplayLayer? {
         didSet {
-            oldValue?.removeFromSuperlayer()
-            if let displayLayer {
-                layer.addSublayer(displayLayer)
-                setNeedsLayout()
+            guard oldValue !== displayLayer else { return }
+            if oldValue?.superlayer === layer {
+                oldValue?.removeFromSuperlayer()
             }
+            if let displayLayer, displayLayer.superlayer !== layer {
+                layer.addSublayer(displayLayer)
+            }
+            setNeedsLayout()
         }
+    }
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: 360, height: 240)
     }
     override func layoutSubviews() {
         super.layoutSubviews()
         // Never leave the layer at zero size: fall back to 3:2.
+        // Only assign on change, without implicit animation, so this
+        // can never feed back into another layout pass.
         let rect = bounds.width > 1 && bounds.height > 1
             ? bounds
             : CGRect(x: 0, y: 0, width: 360, height: 240)
-        displayLayer?.frame = rect
+        guard let displayLayer, displayLayer.frame != rect else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.frame = rect
+        CATransaction.commit()
     }
 }
 
@@ -64,7 +77,7 @@ enum FollowMode: String, CaseIterable, Identifiable {
 /// 深色简洁，橙色主按钮。渲染链路（v3 IOSurface 修复）不在此文件，未改动。
 struct ContentView: View {
     @StateObject private var engine = PrompterEngine()
-    @State private var pip = PiPController()
+    @StateObject private var pip = PiPController()
     @State private var showEditor = false
     @State private var panelExpanded = true
     @State private var adjustExpanded = false

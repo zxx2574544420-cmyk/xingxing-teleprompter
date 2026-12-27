@@ -23,7 +23,7 @@ workflows:
           ls -lh Teleprompter-unsigned.ipa
       - name: Simulator self-test screenshot
         script: |
-          set -x
+          set -ex
           echo "PWD=$(pwd) CM_BUILD_DIR=$CM_BUILD_DIR"
           xcodebuild -project Teleprompter.xcodeproj -scheme Teleprompter \
             -configuration Debug -sdk iphonesimulator -derivedDataPath simbuild \
@@ -38,12 +38,43 @@ workflows:
           xcrun simctl boot "$UDID" || true
           xcrun simctl bootstatus "$UDID" -b
           xcrun simctl install "$UDID" "$APP"
+          check_alive() {
+            if xcrun simctl spawn "$UDID" launchctl list | grep -q "com.xingxing.teleprompter"; then
+              echo "ALIVE: com.xingxing.teleprompter is running"
+              return 0
+            fi
+            echo "CRASHED: com.xingxing.teleprompter is NOT running"
+            echo "--- crash reports ---"
+            find "$HOME/Library/Developer/CoreSimulator/Devices/$UDID" -name "*Teleprompter*" -mmin -15 2>/dev/null | head -5 | while read -r f; do echo "== $f"; cat "$f"; done
+            find "$HOME/Library/Logs/DiagnosticReports" -name "*Teleprompter*" -mmin -15 2>/dev/null | head -5 | while read -r f; do echo "== $f"; cat "$f"; done
+            echo "--- recent app log ---"
+            xcrun simctl spawn "$UDID" log show --last 3m --predicate 'process == "Teleprompter"' 2>/dev/null | tail -100 || true
+            return 1
+          }
+          # 1) Plain launch: catches launch-time crashes (v4 died here).
+          xcrun simctl launch "$UDID" com.xingxing.teleprompter
+          sleep 6
+          xcrun simctl io "$UDID" screenshot "$(pwd)/sim-launch.png"
+          ls -lh "$(pwd)/sim-launch.png"
+          check_alive || exit 1
+          xcrun simctl terminate "$UDID" com.xingxing.teleprompter || true
+          sleep 2
+          # 2) Auto-start launch: rendering + subtitles in the screenshot.
           xcrun simctl launch "$UDID" com.xingxing.teleprompter -autoStart
           sleep 10
-          xcrun simctl io "$UDID" screenshot "$CM_BUILD_DIR/sim.png"
-          ls -lh "$CM_BUILD_DIR/sim.png"
-          file "$CM_BUILD_DIR/sim.png"
-          test -s "$CM_BUILD_DIR/sim.png"
+          xcrun simctl io "$UDID" screenshot "$(pwd)/sim.png"
+          ls -lh "$(pwd)/sim.png"
+          file "$(pwd)/sim.png"
+          test -s "$(pwd)/sim.png"
+          check_alive || exit 1
+          # Artifacts are collected relative to the clone dir; also copy
+          # into $CM_BUILD_DIR in case it differs, and list both.
+          if [ "$CM_BUILD_DIR" != "$(pwd)" ]; then
+            cp "$(pwd)/sim.png" "$CM_BUILD_DIR/sim.png" || true
+            cp "$(pwd)/sim-launch.png" "$CM_BUILD_DIR/sim-launch.png" || true
+          fi
+          ls -lh sim.png sim-launch.png "$CM_BUILD_DIR/sim.png" || true
     artifacts:
       - Teleprompter-unsigned.ipa
       - sim.png
+      - sim-launch.png
