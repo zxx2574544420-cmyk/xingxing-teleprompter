@@ -77,6 +77,8 @@ final class PiPController: NSObject, ObservableObject {
     private var rendering = false
     private var pumpTimer: DispatchSourceTimer?
     private var interruptionCount = 0
+    private var interruptionActive = false
+    private var floatingWanted = false
     private var startFailureCount = 0
     private var diagnosticsTimer: Timer?
 
@@ -290,6 +292,7 @@ final class PiPController: NSObject, ObservableObject {
     }
 
     private func beginFloating() {
+        floatingWanted = true
         activateAudioSession()
         startMicCapture()
         startSilentAudio()
@@ -310,6 +313,7 @@ final class PiPController: NSObject, ObservableObject {
     }
 
     func stop() {
+        floatingWanted = false
         pipController?.stopPictureInPicture()
     }
 
@@ -354,6 +358,11 @@ final class PiPController: NSObject, ObservableObject {
             // the deprecated HFP option; dropped.)
             try session.setCategory(.playAndRecord, mode: .videoChat,
                                     options: [.defaultToSpeaker, .mixWithOthers])
+            // v13: align to Camera's 48kHz so switching apps does not
+            // force a route/sample-rate reconfig that stops the engine.
+            // Deliberately no setPreferredIOBufferDuration: a small
+            // buffer fights Camera's and adds wakeups for no benefit.
+            try? session.setPreferredSampleRate(48000)
             try session.setActive(true)
         } catch {
             lastError = "音频会话失败：\(error.localizedDescription)"
@@ -394,10 +403,12 @@ final class PiPController: NSObject, ObservableObject {
                 // the mic, which can get our PiP stopped. Just count
                 // it; recovery happens on .ended below.
                 self.interruptionCount += 1
+                self.interruptionActive = true
                 self.micCaptureRunning = false
                 self.updateDiagnostics()
                 return
             }
+            self.interruptionActive = false
             self.activateAudioSession()
             self.startMicCapture()
             self.startSilentAudio()
@@ -406,8 +417,23 @@ final class PiPController: NSObject, ObservableObject {
         NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: audioEngine, queue: .main) { [weak self] _ in
-            guard let self, self.micCaptureRunning else { return }
+            // v13: old guard required micCaptureRunning, but an
+            // interruption sets it false first, so the recovery path
+            // could never run. Gate on intent + no active interruption.
+            guard let self, self.floatingWanted, !self.interruptionActive else { return }
             self.startMicCapture()
+        }
+        for name in [AVAudioSession.routeChangeNotification,
+                     AVAudioSession.mediaServicesWereResetNotification] {
+            NotificationCenter.default.addObserver(
+                forName: name, object: AVAudioSession.sharedInstance(),
+                queue: .main) { [weak self] _ in
+                guard let self, self.floatingWanted,
+                      !self.interruptionActive else { return }
+                self.activateAudioSession()
+                self.startMicCapture()
+                self.startSilentAudio()
+            }
         }
     }
 
@@ -479,7 +505,10 @@ final class PiPController: NSObject, ObservableObject {
             + " 他音:\(session.isOtherAudioPlaying ? "有" : "无")"
             + " 麦克风:\(perm)/\(audioEngine.isRunning ? "引擎跑" : "引擎停")"
             + " 保活:\(silentPlayer?.isPlaying == true ? "播" : "停")"
-            + " 打断:\(interruptionCount)"
+            + " 打断:\(interruptionCount)\(interruptionActive ? "(中)" : "")"
+            + " 采样:\(Int(session.sampleRate))"
+            + " 低电:\(ProcessInfo.processInfo.isLowPowerModeEnabled ? "是" : "否")"
+            + " 热:\(ProcessInfo.processInfo.thermalState.rawValue)"
             + " 源:\(srcText)"
             + " 后台:\(modes) 帧:\(framesEnqueued)"
             + " 包:\(Bundle.main.bundleIdentifier ?? "?")"
@@ -495,7 +524,16 @@ final class PiPController: NSObject, ObservableObject {
         guard diagnosticsTimer == nil else { return }
         diagnosticsTimer = Timer.scheduledTimer(withTimeInterval: 1.0,
                                                 repeats: true) { [weak self] _ in
-            self?.updateDiagnostics()
+            guard let self else { return }
+            // v13 watchdog: if the system stopped the engine/player in
+            // background (no notification, or one we missed) and no
+            // interruption is active, restart keep-alive within 1s
+            // instead of staying dead until the user returns.
+            if self.floatingWanted && !self.interruptionActive {
+                if !self.audioEngine.isRunning { self.startMicCapture() }
+                if self.silentPlayer?.isPlaying != true { self.startSilentAudio() }
+            }
+            self.updateDiagnostics()
         }
     }
 
@@ -503,7 +541,9 @@ final class PiPController: NSObject, ObservableObject {
         guard silentPlayer == nil else { silentPlayer?.play(); return }
         // 1 second of silent 16-bit PCM wav, looped at near-zero volume.
         var data = Data()
-        let sampleRate = 8000
+        // v13: 48kHz to match Camera/session; an 8kHz file can pull
+        // the session sample rate down and fight Camera's 48kHz.
+        let sampleRate = 48000
         let byteCount = sampleRate * 2
         func appendLE32(_ v: UInt32) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 4)) }
         func appendLE16(_ v: UInt16) { var x = v.littleEndian; data.append(Data(bytes: &x, count: 2)) }
