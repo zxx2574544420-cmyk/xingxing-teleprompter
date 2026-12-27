@@ -1,0 +1,32 @@
+name: Teleprompter
+options:
+  bundleIdPrefix: com.xingxing
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  Teleprompter:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    info:
+      path: Sources/Info.plist
+      properties:
+        CFBundleDisplayName: 星星提词器
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIBackgroundModes:
+          - audio
+        NSMicrophoneUsageDescription: 提词器不需要录音，此权限仅在后续语音跟读时使用。
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.xingxing.teleprompter
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
