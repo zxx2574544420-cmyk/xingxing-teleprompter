@@ -16,8 +16,8 @@ enum FollowMode: String, CaseIterable, Identifiable {
 }
 
 final class PrompterEngine: ObservableObject {
-    @Published var script: String = "永修跨年还没定去哪？铜锣湾西西里，炭火烧烤、精酿调酒，朋友小聚倒计时。位置不多，私信留座。"
-    @Published var fontSize: Double = 44
+    @Published var script: String = ""
+    @Published var fontSize: Double = 56
     @Published var speed: Double = 42          // points per second in PiP space
     @Published var background: PrompterBackground = .transparent
     @Published var followMode: FollowMode = .voice

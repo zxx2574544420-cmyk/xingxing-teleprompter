@@ -1011,10 +1011,10 @@ final class PiPController: NSObject, ObservableObject {
         context.clear(rect)
         switch engine.background {
         case .transparent:
-            main = .white; dim = UIColor(white: 0.75, alpha: 1)
+            main = .white; dim = UIColor(white: 0.85, alpha: 1)
         case .black:
             UIColor.black.setFill(); context.fill(rect)
-            main = .white; dim = UIColor(white: 0.55, alpha: 1)
+            main = .white; dim = UIColor(white: 0.7, alpha: 1)
         case .white:
             UIColor.white.setFill(); context.fill(rect)
             main = .black; dim = UIColor(white: 0.45, alpha: 1)
@@ -1050,7 +1050,7 @@ final class PiPController: NSObject, ObservableObject {
                 }
                 built.append("") // gap between sentences
             }
-            cachedLines = built.isEmpty ? ["（先编辑文案）"] : built
+            cachedLines = built.isEmpty ? ["点编辑文案", "粘贴你的文案"] : built
             cachedTotalHeight = Double(cachedLines.count) * Double(lineHeight)
         }
         let lines = cachedLines
@@ -1075,18 +1075,14 @@ final class PiPController: NSObject, ObservableObject {
                 let shadow = NSShadow()
                 // 透明底压在相机画面上：重阴影 + 描边保证任何底色可读。
                 shadow.shadowColor = engine.background == .white
-                    ? UIColor(white: 0, alpha: 0.25) : UIColor(white: 0, alpha: 0.95)
-                shadow.shadowOffset = CGSize(width: 0, height: 2)
-                shadow.shadowBlurRadius = engine.background == .transparent ? 7 : 4
+                    ? UIColor(white: 0, alpha: 0.18) : UIColor(white: 0, alpha: 0.75)
+                shadow.shadowOffset = CGSize(width: 0, height: 1)
+                shadow.shadowBlurRadius = 2
                 var attrs: [NSAttributedString.Key: Any] = [
-                    .font: UIFont.boldSystemFont(ofSize: fontSize),
+                    .font: UIFont.systemFont(ofSize: fontSize, weight: .heavy),
                     .foregroundColor: color,
                     .paragraphStyle: paragraph,
                     .shadow: shadow]
-                if engine.background != .white {
-                    attrs[.strokeColor] = UIColor(white: 0, alpha: 0.9)
-                    attrs[.strokeWidth] = -2.0
-                }
                 return attrs
             }
             cachedAttrs = ["current": makeAttrs(.systemOrange),

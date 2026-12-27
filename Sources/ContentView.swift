@@ -131,6 +131,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showEditor) { editorSheet }
         .onAppear {
+            engine.background = .transparent
             pip.engine = engine
             // Simulator self-test: launch with -autoStart to begin
             // rendering immediately so the screenshot shows subtitles.
@@ -180,11 +181,6 @@ struct ContentView: View {
             }
             .font(.caption2)
             .foregroundColor(.secondary)
-            Text(engine.diagnostics)
-                .font(.caption2)
-                .foregroundColor(.orange)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -279,7 +275,7 @@ struct ContentView: View {
                         .font(.footnote.bold())
                         .foregroundColor(.secondary)
                 }
-                Text(firstSentence)
+                Text(engine.script.isEmpty ? "点这里粘贴文案" : firstSentence)
                     .font(.subheadline)
                     .foregroundColor(.white.opacity(0.85))
                     .lineLimit(1)
@@ -301,6 +297,11 @@ struct ContentView: View {
     private var editorSheet: some View {
         NavigationView {
             VStack(alignment: .leading, spacing: 10) {
+                if engine.script.isEmpty {
+                    Text("把文案粘贴到下面")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
                 TextEditor(text: $engine.script)
                     .font(.title3)
                     .padding(8)
@@ -435,6 +436,11 @@ struct ContentView: View {
                 .font(.subheadline.bold())
                 .tint(.orange)
 
+                Text(engine.diagnostics)
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("调试：\(engine.debugInfo)")
                     .font(.caption2)
                     .foregroundColor(.secondary)
