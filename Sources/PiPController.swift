@@ -70,6 +70,8 @@ final class PiPController: NSObject, ObservableObject {
     private var frameIndex: Int64 = 0
     private var lastTick: Date?
     private var rendering = false
+    private var pumpTimer: DispatchSourceTimer?
+    private var interruptionCount = 0
 
     // Debug counters, surfaced in the preview label once a second.
     private var framesEnqueued = 0
@@ -240,12 +242,22 @@ final class PiPController: NSObject, ObservableObject {
     }
 
     private func enqueueFrame(_ sample: CMSampleBuffer) {
+        // v10: never enqueue into a renderer that is not ready. The
+        // inline preview layer stops draining once PiP floats (system
+        // placeholder); blindly enqueueing into it fills its queue,
+        // flips it to .failed and can stall the shared synchronizer,
+        // freezing/killing the PiP window. Call layer always gets the
+        // frame; preview only while it is actually draining.
         if #available(iOS 18.0, *) {
-            displayLayer.sampleBufferRenderer.enqueue(sample)
             callLayer.sampleBufferRenderer.enqueue(sample)
+            if displayLayer.sampleBufferRenderer.isReadyForMoreMediaData {
+                displayLayer.sampleBufferRenderer.enqueue(sample)
+            }
         } else {
-            displayLayer.enqueue(sample)
             callLayer.enqueue(sample)
+            if displayLayer.isReadyForMoreMediaData {
+                displayLayer.enqueue(sample)
+            }
         }
     }
 
@@ -279,15 +291,33 @@ final class PiPController: NSObject, ObservableObject {
             return
         }
         // Give the layer a few frames before asking iOS to float it.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            guard let self, !pipController.isPictureInPictureActive else { return }
-            pipController.startPictureInPicture()
-            self.engine?.status = "悬浮小窗开启中…"
-        }
+        // v10: retry until PiP is actually possible/active instead of
+        // one blind start call (a start while not possible fails
+        // silently and the user sees "no window at all").
+        startPiPWithRetry(attempt: 0)
     }
 
     func stop() {
         pipController?.stopPictureInPicture()
+    }
+
+    private func startPiPWithRetry(attempt: Int) {
+        guard let pipController, !pipController.isPictureInPictureActive else { return }
+        if pipController.isPictureInPicturePossible {
+            pipController.startPictureInPicture()
+            engine?.status = "悬浮小窗开启中…"
+            updateDiagnostics()
+            return
+        }
+        if attempt < 20 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                self?.startPiPWithRetry(attempt: attempt + 1)
+            }
+        } else {
+            lastError = "系统不允许小窗启动（possible=false），看诊断行"
+            engine?.status = lastError
+            updateDiagnostics()
+        }
     }
 
     // MARK: - Keep-alive audio (silent, playback only, never records)
@@ -299,8 +329,12 @@ final class PiPController: NSObject, ObservableObject {
         // as media playback, and iOS hides that PiP over Camera.
         let session = AVAudioSession.sharedInstance()
         do {
+            // v10: mixWithOthers so Camera/Douyin taking the mic does
+            // not hard-interrupt our session and suspend the app;
+            // defaultToSpeaker keeps call routing. (allowBluetooth is
+            // the deprecated HFP option; dropped.)
             try session.setCategory(.playAndRecord, mode: .videoChat,
-                                    options: [.defaultToSpeaker, .allowBluetooth])
+                                    options: [.defaultToSpeaker, .mixWithOthers])
             try session.setActive(true)
         } catch {
             lastError = "音频会话失败：\(error.localizedDescription)"
@@ -317,8 +351,24 @@ final class PiPController: NSObject, ObservableObject {
             object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] note in
             guard let self,
                   let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  AVAudioSession.InterruptionType(rawValue: raw) == .ended
+                  let type = AVAudioSession.InterruptionType(rawValue: raw)
             else { return }
+            if type == .began {
+                // Camera/Douyin grabbed the mic. Count it for the
+                // diagnostic line and try to reclaim a shared session
+                // shortly after; videoChat + mixWithOthers usually
+                // allows coexistence.
+                self.interruptionCount += 1
+                self.updateDiagnostics()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    guard let self else { return }
+                    self.activateAudioSession()
+                    self.startMicCapture()
+                    self.startSilentAudio()
+                    self.updateDiagnostics()
+                }
+                return
+            }
             self.activateAudioSession()
             self.startMicCapture()
             self.startSilentAudio()
@@ -370,8 +420,11 @@ final class PiPController: NSObject, ObservableObject {
         let pipState = pipController == nil ? "未建"
             : (pipController!.isPictureInPictureActive ? "悬浮中" : "已建未浮")
         var text = "PiP:\(pipState) 支持:\(AVPictureInPictureController.isPictureInPictureSupported() ? "是" : "否")"
+            + " 可启:\(pipController?.isPictureInPicturePossible == true ? "是" : "否")"
             + " 音频:\(session.category.rawValue)/\(session.mode.rawValue)"
-            + " 麦克风:\(perm)/\(micCaptureRunning ? "采集中" : "未采集")"
+            + " 麦克风:\(perm)/\(micCaptureRunning && audioEngine.isRunning ? "采集中" : "未采集")"
+            + " 保活:\(silentPlayer?.isPlaying == true ? "播" : "停")"
+            + " 打断:\(interruptionCount)"
             + " 后台:\(modes) 帧:\(framesEnqueued)"
         if !lastError.isEmpty { text += " ⚠️\(lastError)" }
         DispatchQueue.main.async { [weak self] in
@@ -439,6 +492,16 @@ final class PiPController: NSObject, ObservableObject {
             }
             self.flushRemovingImage()
             self.requestFramesWhenReady()
+            // v10: independent 30fps pump timer. Relying only on
+            // requestMediaDataWhenReady means frames stop if the
+            // system stops calling back while the window floats over
+            // another app; the timer keeps offering frames whenever
+            // the layer is ready (pumpFrames itself paces to 30fps).
+            let timer = DispatchSource.makeTimerSource(queue: self.renderQueue)
+            timer.schedule(deadline: .now() + 0.1, repeating: 1.0 / 30.0)
+            timer.setEventHandler { [weak self] in self?.pumpFrames() }
+            timer.resume()
+            self.pumpTimer = timer
         }
     }
 
