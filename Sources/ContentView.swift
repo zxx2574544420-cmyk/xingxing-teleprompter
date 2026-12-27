@@ -63,6 +63,11 @@ struct PiPLayerHost: UIViewRepresentable {
         }
         uiView.setNeedsLayout()
     }
+    // v11: intentionally do NOT clear controller.sourceView on
+    // dismantle — SwiftUI can dismantle/recreate representables when
+    // the scene backgrounds, and the video-call content source must
+    // keep pointing at a live view or the floating window dies.
+    static func dismantleUIView(_ uiView: PiPHostView, coordinator: ()) {}
 }
 
 /// 跟读方式，与网页空间版一致。原生版暂只做匀速滚动：

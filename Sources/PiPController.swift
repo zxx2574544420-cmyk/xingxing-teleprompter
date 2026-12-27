@@ -41,7 +41,12 @@ final class PiPController: NSObject, ObservableObject {
     private var callLayer: AVSampleBufferDisplayLayer { callView.sampleBufferDisplayLayer }
     private var callViewController: AVPictureInPictureVideoCallViewController?
     /// Inline source view (preview host); set by PiPLayerHost.
-    weak var sourceView: UIView?
+    /// STRONG reference (v11): SwiftUI may dismantle the representable
+    /// when the scene backgrounds; a weak sourceView would deallocate
+    /// and the video-call content source would point at a dead view,
+    /// killing the floating window. Samples keep the source view alive
+    /// for the whole call.
+    var sourceView: UIView?
     private var pipController: AVPictureInPictureController?
     private var renderSynchronizer: AVSampleBufferRenderSynchronizer?
     /// Below iOS 18 only. Kept here so no code ever reads or writes
@@ -72,6 +77,7 @@ final class PiPController: NSObject, ObservableObject {
     private var rendering = false
     private var pumpTimer: DispatchSourceTimer?
     private var interruptionCount = 0
+    private var startFailureCount = 0
 
     // Debug counters, surfaced in the preview label once a second.
     private var framesEnqueued = 0
@@ -144,7 +150,9 @@ final class PiPController: NSObject, ObservableObject {
             // 720x480 frame buffer is scaled into it.
             callVC.preferredContentSize = CGSize(width: 360, height: 240)
             callVC.view.backgroundColor = .black
-            callVC.view.bounds = CGRect(x: 0, y: 0, width: 360, height: 240)
+            // v11: do NOT set callVC.view.bounds manually — the system
+            // sizes the PiP window from preferredContentSize and the
+            // callView edge constraints; a hand-set bounds fights both.
             callView.translatesAutoresizingMaskIntoConstraints = false
             callVC.view.addSubview(callView)
             NSLayoutConstraint.activate([
@@ -339,6 +347,21 @@ final class PiPController: NSObject, ObservableObject {
         } catch {
             lastError = "音频会话失败：\(error.localizedDescription)"
             engine?.status = lastError
+            // v11: setActive commonly fails transiently right after an
+            // interruption ends; retry once shortly after instead of
+            // leaving the session dead (dead session = app suspends
+            // in background = PiP gone).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self else { return }
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    self.startMicCapture()
+                    self.startSilentAudio()
+                } catch {
+                    self.lastError = "音频会话重试仍失败：\(error.localizedDescription)"
+                }
+                self.updateDiagnostics()
+            }
         }
     }
 
@@ -354,19 +377,14 @@ final class PiPController: NSObject, ObservableObject {
                   let type = AVAudioSession.InterruptionType(rawValue: raw)
             else { return }
             if type == .began {
-                // Camera/Douyin grabbed the mic. Count it for the
-                // diagnostic line and try to reclaim a shared session
-                // shortly after; videoChat + mixWithOthers usually
-                // allows coexistence.
+                // v11: do NOT try to reclaim the session while the
+                // interruption is active. setActive during another
+                // app's recording either fails or fights Camera for
+                // the mic, which can get our PiP stopped. Just count
+                // it; recovery happens on .ended below.
                 self.interruptionCount += 1
+                self.micCaptureRunning = false
                 self.updateDiagnostics()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    guard let self else { return }
-                    self.activateAudioSession()
-                    self.startMicCapture()
-                    self.startSilentAudio()
-                    self.updateDiagnostics()
-                }
                 return
             }
             self.activateAudioSession()
@@ -384,6 +402,10 @@ final class PiPController: NSObject, ObservableObject {
 
     /// Start (or restart) real input capture; buffers are discarded.
     private func startMicCapture() {
+        // v11: stop before reconfiguring — removeTap/installTap on a
+        // running engine can throw or silently keep the old format
+        // after Camera changed the route/sample rate.
+        if audioEngine.isRunning { audioEngine.stop() }
         let input = audioEngine.inputNode
         input.removeTap(onBus: 0)
         let format = input.outputFormat(forBus: 0)
@@ -508,7 +530,30 @@ final class PiPController: NSObject, ObservableObject {
     /// Called on renderQueue whenever the layer wants more media data.
     /// Enqueues frames at a steady 30fps cadence, only while the layer
     /// reports it is ready for more.
+    /// v11: PTS is a frame counter, but the synchronizer/timebase runs
+    /// in real time. If the pump stalls (background throttling, Camera
+    /// grabbing resources), PTS falls seconds behind the clock and the
+    /// renderer drops/stalls frames — window freezes then vanishes.
+    /// Re-anchor the clock to the next PTS whenever drift exceeds 0.5s.
+    private func resyncClockIfDrifted() {
+        let pts = Double(frameIndex) / Double(fps)
+        if #available(iOS 18.0, *) {
+            guard let sync = renderSynchronizer else { return }
+            let now = sync.currentTime().seconds
+            if now.isFinite, abs(now - pts) > 0.5 {
+                sync.setRate(1, time: CMTime(value: frameIndex, timescale: fps))
+            }
+        } else if let timebase = legacyTimebase {
+            let now = CMTimebaseGetTime(timebase).seconds
+            if now.isFinite, abs(now - pts) > 0.5 {
+                CMTimebaseSetTime(timebase, time: CMTime(value: frameIndex, timescale: fps))
+                CMTimebaseSetRate(timebase, rate: 1)
+            }
+        }
+    }
+
     private func pumpFrames() {
+        resyncClockIfDrifted()
         while readyForMoreMediaData {
             // Pace to 30fps: if the next frame is not due yet, wait for
             // the layer to ask again instead of flooding it.
@@ -709,13 +754,31 @@ extension PiPController: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         engine?.pipActive = false
         engine?.status = "小窗已关闭"
+        // v11: reset start-retry budget so the next start() can retry;
+        // rendering keeps running for the inline preview.
+        startFailureCount = 0
         updateDiagnostics()
+    }
+    /// v11: samples (DeltaChat, ARTC) all implement restore; without
+    /// it, tapping the PiP window to return can leave the controller
+    /// in a stopped state that never restarts cleanly.
+    func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        completionHandler(true)
     }
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     failedToStartPictureInPictureWithError error: Error) {
         lastError = "小窗启动失败：\(error.localizedDescription)"
         engine?.status = lastError
         updateDiagnostics()
+        // v11: a failed start was previously terminal. Retry a few
+        // times (source view may not have been in a window yet).
+        startFailureCount += 1
+        if startFailureCount <= 5 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.startPiPWithRetry(attempt: 0)
+            }
+        }
     }
 }
 
