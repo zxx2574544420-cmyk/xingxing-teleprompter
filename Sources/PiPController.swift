@@ -364,7 +364,8 @@ final class PiPController: NSObject {
         let main: UIColor
         let dim: UIColor
         switch engine.background {
-        case .black: bg = UIColor(red: 0, green: 0.08, blue: 0.32, alpha: 1); main = .white; // deep blue self-check bg: a black frame now proves pixels never arrived dim = UIColor(white: 0.55, alpha: 1)
+        // Deep blue self-check bg: a black frame now proves pixels never arrived.
+        case .black: bg = UIColor(red: 0, green: 0.08, blue: 0.32, alpha: 1); main = .white; dim = UIColor(white: 0.55, alpha: 1)
         case .gray: bg = UIColor(white: 0.25, alpha: 1); main = .white; dim = UIColor(white: 0.7, alpha: 1)
         case .white: bg = .white; main = .black; dim = UIColor(white: 0.45, alpha: 1)
         }
