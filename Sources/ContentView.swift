@@ -49,7 +49,8 @@ struct PiPLayerHost: UIViewRepresentable {
     let controller: PiPController
     func makeUIView(context: Context) -> PiPHostView {
         let view = PiPHostView()
-        view.backgroundColor = .black
+        view.backgroundColor = .clear
+        view.isOpaque = false
         view.displayLayer = controller.displayLayer
         controller.sourceView = view
         return view
@@ -70,13 +71,25 @@ struct PiPLayerHost: UIViewRepresentable {
     static func dismantleUIView(_ uiView: PiPHostView, coordinator: ()) {}
 }
 
-/// 跟读方式，与网页空间版一致。原生版暂只做匀速滚动：
-/// 不占麦克风，切原相机时小窗不会被系统停掉。
-enum FollowMode: String, CaseIterable, Identifiable {
-    case voice = "语音跟读"
-    case volume = "音量滚动"
-    case steady = "匀速滚动"
-    var id: String { rawValue }
+/// 透明预览棋盘格。
+struct Checkerboard: View {
+    var body: some View {
+        Canvas { ctx, size in
+            let cell: CGFloat = 18
+            var y: CGFloat = 0
+            var row = 0
+            while y < size.height {
+                var x: CGFloat = row % 2 == 0 ? 0 : cell
+                while x < size.width {
+                    ctx.fill(Path(CGRect(x: x, y: y, width: cell, height: cell)),
+                             with: .color(Color(white: 0.32)))
+                    x += cell * 2
+                }
+                y += cell
+                row += 1
+            }
+        }
+    }
 }
 
 /// UI 与网页空间版一致的简洁版式：
@@ -91,7 +104,6 @@ struct ContentView: View {
     @State private var showEditor = false
     @State private var panelExpanded = true
     @State private var adjustExpanded = false
-    @State private var followMode: FollowMode = .steady
 
     private var firstSentence: String {
         engine.sentences.first ?? "（暂无文案，点这里编辑）"
@@ -150,7 +162,13 @@ struct ContentView: View {
             PiPLayerHost(controller: pip)
                 .aspectRatio(3.0 / 2.0, contentMode: .fit)
                 .frame(maxWidth: .infinity)
-                .background(Color.black)
+                // 棋盘格底：透明底时能看出来是真透明，不是黑底。
+                .background(
+                    ZStack {
+                        Color(white: 0.22)
+                        Checkerboard()
+                    }
+                )
                 .cornerRadius(12)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12)
@@ -314,22 +332,28 @@ struct ContentView: View {
 
     private var followModeRow: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Picker("跟读方式", selection: $followMode) {
+            Picker("跟读方式", selection: $engine.followMode) {
                 ForEach(FollowMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
                 }
             }
             .pickerStyle(.segmented)
-            .onChange(of: followMode) { mode in
-                if mode != .steady {
-                    engine.status = "原生版暂只匀速滚动，不占麦克风、切相机不黑"
+            .onChange(of: engine.followMode) { mode in
+                pip.engine = engine
+                pip.setFollowMode(mode)
+            }
+            Text(engine.followMode == .voice
+                 ? "语音跟读：念到哪字幕滚到哪（同音字也能对上）。\(engine.voiceStatus)"
+                 : "匀速滚动：按下面速度自己滚。")
+                .font(.caption)
+                .foregroundColor(.secondary)
+            // 底色放主面板显眼处：透明底默认，压在相机画面上只见字。
+            Picker("底色", selection: $engine.background) {
+                ForEach(PrompterBackground.allCases) { bg in
+                    Text(bg.rawValue).tag(bg)
                 }
             }
-            if followMode != .steady {
-                Text("原生版暂只匀速滚动（不占麦克风，切原相机小窗不黑），已按匀速走。")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
+            .pickerStyle(.segmented)
         }
     }
 
@@ -399,13 +423,6 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
                         .frame(width: 34, alignment: .trailing)
                 }
-                Picker("底色", selection: $engine.background) {
-                    ForEach(PrompterBackground.allCases) { bg in
-                        Text(bg.rawValue).tag(bg)
-                    }
-                }
-                .pickerStyle(.segmented)
-
                 HStack(spacing: 10) {
                     Button("⏪ 回退一句") { engine.skipSentences(-1) }
                         .frame(maxWidth: .infinity)

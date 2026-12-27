@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import Speech
 import Combine
 import UIKit
 
@@ -62,6 +63,13 @@ final class PiPController: NSObject, ObservableObject {
     private let audioEngine = AVAudioEngine()
     private var micCaptureRunning = false
     private var lastError = ""
+    // 语音跟读：与保活共用同一个 audioEngine 的 tap，不另开麦克风，
+    // 切相机时相机抢麦走原有中断恢复路径，识别任务随之重建。
+    private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var speechWanted = false
+    private var speechRestartCount = 0
 
     weak var engine: PrompterEngine?
 
@@ -115,6 +123,7 @@ final class PiPController: NSObject, ObservableObject {
         displayLayer.frame = CGRect(x: 0, y: 0, width: 360, height: 240)
         callLayer.videoGravity = .resizeAspect
         callLayer.backgroundColor = UIColor.clear.cgColor
+        callLayer.isOpaque = false
         callView.frame = CGRect(x: 0, y: 0, width: 720, height: 480)
         observeAudioInterruptions()
     }
@@ -165,7 +174,12 @@ final class PiPController: NSObject, ObservableObject {
             // 300x200 keeps the 3:2 frame ratio inside the system's
             // PiP window bounds on iPhone (360pt is near full width).
             callVC.preferredContentSize = CGSize(width: 300, height: 200)
-            callVC.view.backgroundColor = .black
+            // 透明底必须真透明：callVC/callView 若刷黑，帧再透明
+            // PiP 合成出来也是黑底（之前透明底看着像黑底的原因）。
+            callVC.view.backgroundColor = .clear
+            callVC.view.isOpaque = false
+            callView.backgroundColor = .clear
+            callView.isOpaque = false
             // v11: do NOT set callVC.view.bounds manually — the system
             // sizes the PiP window from preferredContentSize and the
             // callView edge constraints; a hand-set bounds fights both.
@@ -287,6 +301,27 @@ final class PiPController: NSObject, ObservableObject {
 
     func start() {
         setupIfNeeded()
+        speechWanted = engine?.followMode == .voice
+        if speechWanted {
+            SFSpeechRecognizer.requestAuthorization { [weak self] status in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    switch status {
+                    case .authorized:
+                        self.engine?.voiceStatus = "语音跟读已授权，念到哪滚到哪"
+                        if self.floatingWanted { self.startSpeechRecognition() }
+                    case .denied, .restricted:
+                        self.speechWanted = false
+                        self.engine?.voiceStatus = "语音识别没授权，已按匀速滚动（去设置打开）"
+                        self.engine?.followMode = .steady
+                    case .notDetermined:
+                        self.engine?.voiceStatus = "语音识别待授权"
+                    @unknown default:
+                        break
+                    }
+                }
+            }
+        }
         // Mic permission must be granted BEFORE activating a
         // playAndRecord/videoChat session, otherwise iOS does not
         // treat the app as being in a call and Camera kills the PiP.
@@ -338,6 +373,7 @@ final class PiPController: NSObject, ObservableObject {
         activateAudioSession()
         startMicCapture()
         startSilentAudio()
+        if speechWanted { startSpeechRecognition() }
         startRendering()
         startDiagnosticsTimer()
         updateDiagnostics()
@@ -356,6 +392,8 @@ final class PiPController: NSObject, ObservableObject {
 
     func stop() {
         floatingWanted = false
+        speechWanted = false
+        stopSpeechRecognition()
         endBackgroundTask()
         pipController?.stopPictureInPicture()
     }
@@ -455,6 +493,8 @@ final class PiPController: NSObject, ObservableObject {
             self.activateAudioSession()
             self.startMicCapture()
             self.startSilentAudio()
+            // 相机抢麦期间识别任务已死，中断结束重建。
+            if self.speechWanted { self.startSpeechRecognition() }
             self.updateDiagnostics()
         }
         NotificationCenter.default.addObserver(
@@ -476,6 +516,7 @@ final class PiPController: NSObject, ObservableObject {
                 self.activateAudioSession()
                 self.startMicCapture()
                 self.startSilentAudio()
+                if self.speechWanted { self.startSpeechRecognition() }
             }
         }
     }
@@ -493,7 +534,10 @@ final class PiPController: NSObject, ObservableObject {
             lastError = "麦克风输入不可用（权限或设备）"
             return
         }
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            // 保活 + 语音跟读共用这一路麦克风，不另开引擎跟相机抢。
+            self?.recognitionRequest?.append(buffer)
+        }
         audioEngine.prepare()
         do {
             try audioEngine.start()
@@ -560,6 +604,8 @@ final class PiPController: NSObject, ObservableObject {
             + " 低电:\(ProcessInfo.processInfo.isLowPowerModeEnabled ? "是" : "否")"
             + " 热:\(ProcessInfo.processInfo.thermalState.rawValue)"
             + " 源:\(srcText)"
+            + " 跟读:\(engine?.followMode.rawValue ?? "?")/\(recognitionTask != nil ? "识别中" : "未识别")"
+            + " 底:\(engine?.background.rawValue ?? "?")"
             + " 后台:\(modes) 帧:\(framesEnqueued) 池失败:\(poolFailures)"
             + " 包:\(Bundle.main.bundleIdentifier ?? "?")"
         if !lastError.isEmpty { text += " ⚠️\(lastError)" }
@@ -584,6 +630,9 @@ final class PiPController: NSObject, ObservableObject {
             if self.floatingWanted && !self.interruptionActive {
                 if !self.audioEngine.isRunning { self.startMicCapture() }
                 if self.silentPlayer?.isPlaying != true { self.startSilentAudio() }
+                if self.speechWanted && self.recognitionTask == nil {
+                    self.startSpeechRecognition()
+                }
             }
             self.renewBackgroundTask()
             self.updateDiagnostics()
@@ -591,6 +640,94 @@ final class PiPController: NSObject, ObservableObject {
         timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
         diagnosticsTimer = timer
+    }
+
+    // MARK: - 语音跟读（SFSpeechRecognizer 中文）
+
+    /// 界面切换跟读方式时调用。
+    func setFollowMode(_ mode: FollowMode) {
+        engine?.followMode = mode
+        speechWanted = mode == .voice
+        if speechWanted {
+            SFSpeechRecognizer.requestAuthorization { [weak self] status in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if status == .authorized {
+                        self.engine?.voiceStatus = "语音跟读已授权，念到哪滚到哪"
+                        if self.floatingWanted { self.startSpeechRecognition() }
+                    } else if status == .denied || status == .restricted {
+                        self.speechWanted = false
+                        self.engine?.followMode = .steady
+                        self.engine?.voiceStatus = "语音识别没授权，已按匀速滚动（去设置打开）"
+                    }
+                }
+            }
+        } else {
+            stopSpeechRecognition()
+            engine?.voiceStatus = "匀速滚动"
+        }
+    }
+
+    private func startSpeechRecognition() {
+        guard speechWanted, floatingWanted else { return }
+        guard let speechRecognizer, speechRecognizer.isAvailable else {
+            engine?.voiceStatus = "语音识别暂不可用，已按匀速滚动"
+            return
+        }
+        stopSpeechRecognition()
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        // 能本地识别就本地：不依赖网络、延迟低；不支持时系统自动走云端。
+        if speechRecognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
+        // 把文案喂给识别器当上下文，专名/店名识别更准。
+        if let engine {
+            request.contextualStrings = engine.sentences
+        }
+        recognitionRequest = request
+        recognitionTask = speechRecognizer.recognitionTask(with: request) { [weak self] result, error in
+            guard let self else { return }
+            if let result {
+                let text = result.bestTranscription.formattedString
+                DispatchQueue.main.async {
+                    guard let engine = self.engine else { return }
+                    if engine.matchRecognized(text) {
+                        engine.voiceStatus = "跟读中：…\(String(text.suffix(12)))"
+                    }
+                }
+                if result.isFinal {
+                    self.restartSpeechSoon()
+                }
+            }
+            if error != nil {
+                // 识别任务约 1 分钟到顶/被相机打断都会报错：只要还想
+                // 悬浮跟读就重建，不让跟读悄悄死掉。
+                self.restartSpeechSoon()
+            }
+        }
+        engine?.voiceStatus = "语音跟读中，照着念"
+    }
+
+    private func restartSpeechSoon() {
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        guard speechWanted, floatingWanted, !interruptionActive else { return }
+        speechRestartCount += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, self.speechWanted, self.floatingWanted else { return }
+            if !self.audioEngine.isRunning { self.startMicCapture() }
+            self.startSpeechRecognition()
+        }
+    }
+
+    private func stopSpeechRecognition() {
+        recognitionTask?.cancel()
+        recognitionTask = nil
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
     }
 
     private func startSilentAudio() {
@@ -887,14 +1024,21 @@ final class PiPController: NSObject, ObservableObject {
             paragraph.alignment = .center
             func makeAttrs(_ color: UIColor) -> [NSAttributedString.Key: Any] {
                 let shadow = NSShadow()
+                // 透明底压在相机画面上：重阴影 + 描边保证任何底色可读。
                 shadow.shadowColor = engine.background == .white
-                    ? UIColor(white: 0, alpha: 0.25) : UIColor(white: 0, alpha: 0.85)
+                    ? UIColor(white: 0, alpha: 0.25) : UIColor(white: 0, alpha: 0.95)
                 shadow.shadowOffset = CGSize(width: 0, height: 2)
-                shadow.shadowBlurRadius = 4
-                return [.font: UIFont.boldSystemFont(ofSize: fontSize),
-                        .foregroundColor: color,
-                        .paragraphStyle: paragraph,
-                        .shadow: shadow]
+                shadow.shadowBlurRadius = engine.background == .transparent ? 7 : 4
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .font: UIFont.boldSystemFont(ofSize: fontSize),
+                    .foregroundColor: color,
+                    .paragraphStyle: paragraph,
+                    .shadow: shadow]
+                if engine.background != .white {
+                    attrs[.strokeColor] = UIColor(white: 0, alpha: 0.9)
+                    attrs[.strokeWidth] = -2.0
+                }
+                return attrs
             }
             cachedAttrs = ["current": makeAttrs(.systemOrange),
                            "dim": makeAttrs(dim),

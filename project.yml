@@ -21,7 +21,8 @@ targets:
         UIBackgroundModes:
           - audio
           - voip
-        NSMicrophoneUsageDescription: 提词器不需要录音，此权限仅在后续语音跟读时使用。
+        NSMicrophoneUsageDescription: 语音跟读要听你念到哪一句，字幕才跟得上；同时保活悬浮小窗，切到相机也不消失。不录音、不保存、不上传。
+        NSSpeechRecognitionUsageDescription: 语音跟读把你念的话识别成文字，和文案对位置，念到哪字幕滚到哪。不保存、不上传录音。
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.xingxing.teleprompter
