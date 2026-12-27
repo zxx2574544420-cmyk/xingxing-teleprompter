@@ -203,14 +203,21 @@ final class PrompterEngine: ObservableObject {
         stateLock.lock(); defer { stateLock.unlock() }
         guard isPlaying, countdown == 0, dt > 0 else { return }
         if snapFollowMode == .voice {
-            // 平滑追目标：差得远追得快，接近时放慢，不抖。
+            // v23 灵敏追赶：旧版 max(60, diff*2.5) 追一行要近半秒，
+            // 念完一句字幕还停在原地。改指数式快速逼近：
+            // 每帧吃掉剩余距离的固定比例（dt 归一），
+            // 一行距离约 0.15 秒到位，接近时自然放慢不抖；
+            // 距离大时另有高速下限，不拖尾。
             let diff = voiceTargetOffset - offset
             if diff > 0.5 {
-                offset += min(diff, max(60, diff * 2.5) * dt)
-            } else if Date().timeIntervalSince(lastVoiceMatchAt) > 6 {
-                // 识别卡住/相机抢麦时别冻死：慢速爬行兜底，
-                // 识别恢复后目标会重新接管。
-                offset += snapSpeed * 0.5 * dt
+                let step = diff * (1 - exp(-dt * 10))
+                offset += min(diff, max(step, min(diff, 420 * dt)))
+            } else if Date().timeIntervalSince(lastVoiceMatchAt) > 2.5 {
+                // v23 爬行兜底提前：旧版等 6 秒才爬、还只爬
+                // 半速，念完卡住不动就是它。改 2.5 秒无匹配
+                // 就按设定速度爬，识别一恢复目标立刻接管；
+                // 停顿念稿时 2.5 秒内不动，不会自己跑远。
+                offset += snapSpeed * dt
                 voiceTargetOffset = max(voiceTargetOffset, offset)
             }
         } else {
@@ -307,35 +314,87 @@ final class PrompterEngine: ObservableObject {
         let scriptChars = cachedScriptChars
         let heard = Self.normalizeForMatch(recognized)
         guard !scriptChars.isEmpty, heard.count >= 2 else { return false }
-        let tail = Array(heard.suffix(14))
+        // v23 尾巴缩短 14→8：旧版要念满十几个字尾巴才对得上，
+        // 部分结果刚出来时尾巴里还掺着上一句，推进慢半拍。
+        // 8 字尾巴对齐的是刚念完的最新几个字，部分结果
+        // 一到就能推进。
+        let tail = Array(heard.suffix(8))
         let offsets = cachedCharOffsets
         guard offsets.count == scriptChars.count else { return false }
-        // 搜索窗口：已匹配处往前 10 字到往后 80 字
-        let lo = max(0, voiceMatchedCount - 10)
-        let hi = min(scriptChars.count, voiceMatchedCount + 80)
+        // v23 窗口放宽：往前 6 字（容识别回退修正）、往后
+        // 120 字（念得快/句末一口气念完时不被窗口截住，
+        // 旧版 80 字 + 单次 36 字上限，句末要等好几次
+        // 部分结果才追上，看着就是卡住）。
+        let lo = max(0, voiceMatchedCount - 6)
+        let hi = min(scriptChars.count, voiceMatchedCount + 120)
         guard hi > lo else { return false }
         var bestEnd = -1
         var bestScore = 0.0
         // 候选结束位置逐个比：尾巴与文案片段的最长公共子序列占比
         for end in lo...hi {
-            let start = max(lo, end - tail.count - 4)
+            // 片段只比尾巴长 3 字：太长时尾巴在片段里处处
+            // 都是子序列，多个结束位置同分、对不齐句末。
+            let start = max(lo, end - tail.count - 3)
             let segment = Array(scriptChars[start..<end])
             if segment.isEmpty { continue }
-            let score = Double(lcsLength(tail, segment)) / Double(tail.count)
-            // 同分取更靠前的：重复词/口头禅同分取远会误跳一截。
-            if score > bestScore + 0.001 {
-                bestScore = score
+            var score = Double(lcsLength(tail, segment)) / Double(tail.count)
+            // v23 尾字对齐加分：结束位置正好是刚念完那个字
+            // 的候选优先，句末对齐到真正念到的位置，不停在
+            // 靠前的同分位置。模拟验证：逐字喂部分结果，
+            // 匹配位置与念到位置零滞后、不超前。
+            let tailAligned = end > 0 && scriptChars[end - 1] == tail[tail.count - 1]
+            if tailAligned { score += 0.08 }
+            // 同分取最近防重复词误跳；只有尾字对齐的候选
+            // 才允许近同分取更靠后的（对齐最新念到的字）。
+            if score > bestScore + 0.001
+                || (tailAligned && score >= bestScore - 0.02 && end > bestEnd && score >= 0.45) {
+                if score > bestScore { bestScore = score }
                 bestEnd = end
             }
         }
-        guard bestEnd > voiceMatchedCount, bestScore >= 0.55 else { return false }
-        // 单次最多推进 36 字：串词/背景人声不许一跳半篇。
-        bestEnd = min(bestEnd, voiceMatchedCount + 36)
+        // v23 阈值 0.55→0.45 且至少对上 3 个字：同音错字、
+        // 漏字时也能推进；3 字下限防短尾巴乱跳。
+        guard bestScore >= 0.45, bestScore * Double(tail.count) >= 3 else { return false }
+        if bestEnd <= voiceMatchedCount {
+            // v23 句末确认：识别尾巴对上的位置没超过已匹配处
+            // （念完一句、尾巴还在句内打转），旧版直接返回、
+            // 不刷新时间，字幕冻住等 6 秒爬行。现在确认
+            // 「念到这里了」就刷新匹配时间，并把目标推到
+            // 当前行末尾，下一行立刻往中心走。
+            guard bestEnd >= voiceMatchedCount - 6 else { return false }
+            lastVoiceMatchAt = Date()
+            let lineHeight = fontSize * 1.35
+            let idx = min(max(voiceMatchedCount - 1, 0), offsets.count - 1)
+            voiceTargetOffset = max(voiceTargetOffset, offsets[idx] + lineHeight)
+            return true
+        }
+        // 单次最多推进 60 字：串词/背景人声不许一跳半篇，
+        // 但一口气念完一整句要一次跟上。
+        bestEnd = min(bestEnd, voiceMatchedCount + 60)
         voiceMatchedCount = bestEnd
         lastVoiceMatchAt = Date()
-        // 当前句保持在中心：目标 offset = 该字所在行
+        // v23 目标按行内进度插值：旧版目标只到匹配字所在行
+        // 行首，一行没念完目标不动、念完才跳一行，看着卡。
+        // 现在念到行内几成，目标就往下一行走几成，字幕
+        // 随念随滚；念到行末目标正好是下一行。
+        let lineHeight = fontSize * 1.35
         let idx = min(bestEnd - 1, offsets.count - 1)
-        voiceTargetOffset = max(voiceTargetOffset, offsets[max(0, idx)])
+        var target = offsets[max(0, idx)]
+        if idx >= 0 {
+            var lineStart = idx
+            while lineStart > 0 && offsets[lineStart - 1] == offsets[idx] { lineStart -= 1 }
+            var lineEnd = idx
+            while lineEnd + 1 < offsets.count && offsets[lineEnd + 1] == offsets[idx] { lineEnd += 1 }
+            let lineCount = max(1, lineEnd - lineStart + 1)
+            let progress = Double(idx - lineStart + 1) / Double(lineCount)
+            target += progress * lineHeight
+        }
+        // v23 文末：念到最后几个字，目标直接推过文末，
+        // 不停在最后一行等爬行/循环重置。
+        if bestEnd >= scriptChars.count - 2 {
+            target = max(target, (offsets.last ?? 0) + lineHeight * 2)
+        }
+        voiceTargetOffset = max(voiceTargetOffset, target)
         return true
     }
 

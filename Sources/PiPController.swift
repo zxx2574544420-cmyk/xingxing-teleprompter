@@ -819,7 +819,14 @@ final class PiPController: NSObject, ObservableObject {
         speechGeneration += 1
         let generation = speechGeneration
         let request = SFSpeechAudioBufferRecognitionRequest()
+        // v23 部分结果即时推进：partial 一到就匹配推进，
+        // 不等整句 final；dictation 模式按连续念稿优化，
+        // 关标点省掉等标点判定的延迟（匹配本来就去标点）。
         request.shouldReportPartialResults = true
+        request.taskHint = .dictation
+        if #available(iOS 16.0, *) {
+            request.addsPunctuation = false
+        }
         // 能本地识别就本地：不依赖网络、延迟低。本地模型没下载时
         // 会直接报错，报错后降级云端重试一次，不死循环。
         if speechRecognizer.supportsOnDeviceRecognition && !speechTriedOnDevice {
